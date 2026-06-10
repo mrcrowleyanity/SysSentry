@@ -908,6 +908,59 @@ async def view_helper_agent_readme():
 
 
 # ---------------------------------------------------------------------------
+# Local bundle download (everything needed to run on a Windows PC)
+# ---------------------------------------------------------------------------
+APP_ROOT = ROOT_DIR.parent
+BUNDLE_EXCLUDES = {
+    "node_modules", ".venv", "__pycache__", ".git", ".emergent",
+    "build", "dist", "tests", "test_reports", "memory",
+}
+BUNDLE_FILE_EXCLUDES = {".env", "yarn.lock", "package-lock.json"}
+
+
+@api_router.get("/local-bundle/download")
+async def download_local_bundle():
+    """Stream a zip of the entire codebase, ready to unzip + run locally on Windows."""
+    import io
+    import zipfile
+    from fastapi.responses import StreamingResponse
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for sub in ["backend", "frontend", "helper_agent"]:
+            base = APP_ROOT / sub
+            if not base.exists():
+                continue
+            for p in base.rglob("*"):
+                if not p.is_file():
+                    continue
+                if any(part in BUNDLE_EXCLUDES for part in p.parts):
+                    continue
+                if p.name in BUNDLE_FILE_EXCLUDES:
+                    continue
+                arcname = str(p.relative_to(APP_ROOT))
+                zf.write(p, arcname=arcname)
+        # Top-level helper files
+        for fname in (
+            "README_LOCAL.md",
+            "start_backend.bat",
+            "start_frontend.bat",
+            "start_helper_agent.bat",
+            "start_all.bat",
+        ):
+            fp = APP_ROOT / fname
+            if fp.exists():
+                zf.write(fp, arcname=fname)
+
+    buf.seek(0)
+    return StreamingResponse(
+        buf,
+        media_type="application/zip",
+        headers={"Content-Disposition": 'attachment; filename="SysSentry-local.zip"'},
+    )
+
+
+# ---------------------------------------------------------------------------
 # Wire up app
 # ---------------------------------------------------------------------------
 app.include_router(api_router)
