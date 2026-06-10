@@ -47,6 +47,25 @@ client = AsyncIOMotorClient(mongo_url)
 db = client[os.environ["DB_NAME"]]
 
 EMERGENT_LLM_KEY = os.environ.get("EMERGENT_LLM_KEY", "")
+OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", "").strip()
+ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "").strip()
+
+
+def _api_key_for(provider: str) -> str:
+    """Prefer user-supplied per-provider keys, fall back to Emergent Universal Key."""
+    if provider == "openai" and OPENAI_API_KEY:
+        return OPENAI_API_KEY
+    if provider == "anthropic" and ANTHROPIC_API_KEY:
+        return ANTHROPIC_API_KEY
+    return EMERGENT_LLM_KEY
+
+
+def _key_source(provider: str) -> str:
+    if provider == "openai" and OPENAI_API_KEY:
+        return "user_openai"
+    if provider == "anthropic" and ANTHROPIC_API_KEY:
+        return "user_anthropic"
+    return "emergent_universal"
 
 # ---------------------------------------------------------------------------
 # App + router
@@ -274,14 +293,50 @@ async def _llm_json(
     """Run a non-streaming LLM call and parse JSON output."""
     from emergentintegrations.llm.chat import LlmChat, UserMessage
 
+    api_key = _api_key_for(provider)
+    if not api_key:
+        raise HTTPException(
+            status_code=400,
+            detail=f"No API key configured for provider '{provider}'. "
+                   "Set OPENAI_API_KEY / ANTHROPIC_API_KEY or EMERGENT_LLM_KEY in backend .env.",
+        )
+
     chat = LlmChat(
-        api_key=EMERGENT_LLM_KEY,
+        api_key=api_key,
         session_id=session_id,
         system_message=system_message,
     ).with_model(provider, model)
 
     msg = UserMessage(text=user_message)
-    raw = await chat.send_message(msg)
+    try:
+        raw = await chat.send_message(msg)
+    except HTTPException:
+        raise
+    except Exception as e:
+        err_str = str(e)
+        lower = err_str.lower()
+        if "credit balance is too low" in lower or "insufficient_quota" in lower or "billing" in lower:
+            raise HTTPException(
+                status_code=402,
+                detail=(
+                    f"{provider.title()} account has insufficient credit. "
+                    f"Top up your {provider} billing or switch the provider dropdown to the other model. "
+                    f"(key source: {_key_source(provider)})"
+                ),
+            ) from e
+        if "invalid_api_key" in lower or "authentication" in lower or "401" in err_str:
+            raise HTTPException(
+                status_code=401,
+                detail=(
+                    f"{provider.title()} rejected the API key. "
+                    f"Check your {provider.upper()}_API_KEY in backend .env. "
+                    f"(key source: {_key_source(provider)})"
+                ),
+            ) from e
+        raise HTTPException(
+            status_code=502,
+            detail=f"{provider} call failed: {err_str[:300]}",
+        ) from e
     text = raw if isinstance(raw, str) else getattr(raw, "content", str(raw))
     parsed = _parse_json_blob(text)
     if not parsed:
@@ -798,6 +853,26 @@ async def seed_demo():
         await db.events.insert_many(docs)
 
     return {"ok": True, "events": len(docs), "metrics_id": metrics["id"]}
+
+
+@api_router.get("/llm/status")
+async def llm_status():
+    """Report which providers have a usable key. Never exposes the key itself."""
+    return {
+        "openai": {
+            "key_source": _key_source("openai"),
+            "has_user_key": bool(OPENAI_API_KEY),
+            "available": bool(_api_key_for("openai")),
+            "default_model": _default_model("openai"),
+        },
+        "anthropic": {
+            "key_source": _key_source("anthropic"),
+            "has_user_key": bool(ANTHROPIC_API_KEY),
+            "available": bool(_api_key_for("anthropic")),
+            "default_model": _default_model("anthropic"),
+        },
+        "emergent_universal_available": bool(EMERGENT_LLM_KEY),
+    }
 
 
 # ---------------------------------------------------------------------------
