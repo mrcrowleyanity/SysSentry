@@ -1,0 +1,103 @@
+{
+  "theme": "dark",
+  "archetype": "Archetype 5 (Luxury/Depth) adapted for Tech with Archetype 4 (Swiss & High-Contrast) for a Premium SOC/Terminal Aesthetic",
+  "brand_name": "SysSentry AI",
+  "typography": {
+    "headings": {
+      "family": "Chivo",
+      "weights": ["400", "700"],
+      "classes": "font-sans tracking-tight"
+    },
+    "body": {
+      "family": "IBM Plex Sans",
+      "weights": ["400", "500"],
+      "classes": "font-sans"
+    },
+    "monospace_and_data": {
+      "family": "IBM Plex Mono",
+      "weights": ["400", "600"],
+      "classes": "font-mono tracking-tight"
+    },
+    "hierarchy_rules": "H1 max text-4xl sm:text-5xl. Use fluid scaling. Overlines/labels MUST be uppercase, text-xs, tracking-[0.2em]."
+  },
+  "colors": {
+    "background": {
+      "primary": "#0A0E0C",
+      "secondary": "#111A15",
+      "tertiary": "#15201A"
+    },
+    "headers": {
+      "primary": "#1B3A2F"
+    },
+    "text": {
+      "primary": "#E5ECE9",
+      "secondary": "#8A9C93",
+      "muted": "#5C7065",
+      "inverse": "#0A0E0C"
+    },
+    "status": {
+      "success_accent": "#00FF66",
+      "warning": "#FF9F0A",
+      "critical": "#FF3B30",
+      "info": "#30A0FF"
+    },
+    "border": {
+      "default": "#234537",
+      "focus": "#00FF66"
+    }
+  },
+  "layout_and_spacing": {
+    "strategy": "MODE B: THE 'CONTROL ROOM' GRID",
+    "grid_classes": "grid grid-cols-1 md:grid-cols-3 lg:grid-cols-4 gap-4 lg:gap-6",
+    "spacing_scale": "Tailwind standard, but dense for data. Use p-4 to p-6 inside cards.",
+    "navigation": "Asymmetric left rail navigation (w-16 to w-64 on hover/toggle). Header must be solid #1B3A2F with z-50.",
+    "alignment": "Optical alignment. Left-align dense data, labels, and forms. Center only empty states."
+  },
+  "surface_strategies": {
+    "cards": "Flat, sharp or max rounded-sm (2px to 4px). Background #111A15, 1px solid border #234537. Avoid heavy shadows; rely on border contrast.",
+    "hover_states": "-translate-y-[1px], border-[#35614D], text-white transition-all duration-200.",
+    "glassmorphism": "Avoid in data-heavy areas to prevent visual refraction. Use solid backgrounds.",
+    "decorations": "Subtle background CSS grid pattern: background-image: linear-gradient(to right, #234537 1px, transparent 1px), linear-gradient(to bottom, #234537 1px, transparent 1px); background-size: 24px 24px; opacity: 0.05;"
+  },
+  "components": {
+    "strategy": "Shadcn/UI extensively customized. Strip Vercel-look. Flat, rectangular, dense.",
+    "data_testid": "MANDATORY on all interactive/informational elements (e.g., data-testid='event-log-filter', data-testid='optimization-start-btn').",
+    "charts": "Recharts or Shadcn charts customized with deep dark backgrounds, #00FF66 lines, and no grid or minimal #234537 grid lines.",
+    "buttons": "Primary: bg-[#1B3A2F] border border-[#00FF66]/30 text-[#00FF66] hover:bg-[#00FF66] hover:text-[#0A0E0C]. Secondary: transparent border-[#234537] hover:border-[#8A9C93]."
+  },
+  "icons_and_media": {
+    "icons_library": "@phosphor-icons/react",
+    "icons_instruction": "Use Phosphor Icons (Duotone or Regular) for dense dashboard clarity. Install via: yarn add @phosphor-icons/react",
+    "image_urls": [
+      {
+        "url": "https://images.unsplash.com/photo-1663596990274-3fc2f5a4ce27?crop=entropy&cs=srgb&fm=jpg&ixid=M3w4NjA1NzV8MHwxfHNlYXJjaHwxfHxzZXJ2ZXIlMjByb29tfGVufDB8fHxncmVlbnwxNzgxMDYyMzYwfDA&ixlib=rb-4.1.0&q=85",
+        "category": "background",
+        "description": "Dark green tinted server room/hallway. Use as subtle hero/login background with heavy #0A0E0C overlay (bg-black/80)."
+      },
+      {
+        "url": "https://images.unsplash.com/photo-1523655223303-4e9ef5234587?crop=entropy&cs=srgb&fm=jpg&ixid=M3w3NDQ2NDF8MHwxfHNlYXJjaHwyfHxwcm9jZXNzb3IlMjBtYWNyb3xlbnwwfHx8YmxhY2t8MTc4MTA2MjM2MXww&ixlib=rb-4.1.0&q=85",
+        "category": "optimization_advisor",
+        "description": "Processor macro shot. Use in the Game/Program Spec Advisor card as an accent graphic."
+      }
+    ]
+  },
+  "motion_and_interaction": {
+    "ai_translation": "Use a subtle typing effect for plain-English translation to simulate AI 'thinking/generating' in real-time.",
+    "agent_status": "Pulsing green dot for 'Helper Agent Connection Status'.",
+    "log_stream": "New event logs should slide in from top with a quick flash of their severity color, then settle to standard background."
+  },
+  "accessibility": {
+    "contrast": "Ensure minimum 4.5:1 ratio. Muted text must be checked against #111A15.",
+    "motion": "Respect prefers-reduced-motion media query. Stop animations if true."
+  },
+  "instructions_to_main_agent": [
+    "Strictly follow the color palette. No #1B93A4 (Teal) anywhere.",
+    "Layout should be dense, data-centric 'Control Room' grid.",
+    "Implement a collapsible asymmetric left sidebar.",
+    "Ensure the header uses the exact #1B3A2F color.",
+    "Include 'data-testid' attributes on every button, filter, and alert card.",
+    "Use Phosphor icons. If not available, fallback to Lucide, but ensure consistent sizing.",
+    "Implement real-time visual feedback for the live event log stream.",
+    "Do not use transparent headers. Header must have a solid background."
+  ]
+}
