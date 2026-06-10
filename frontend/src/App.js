@@ -1,54 +1,1060 @@
-import { useEffect } from "react";
-import "@/App.css";
-import { BrowserRouter, Routes, Route } from "react-router-dom";
+import React, { useEffect, useMemo, useState, useCallback } from "react";
 import axios from "axios";
-import { HOME } from "@/constants/testIds";
+import {
+  Activity,
+  Bell,
+  Circuitry as CircuitBoard,
+  Cpu,
+  Database,
+  Gauge,
+  HardDrive,
+  HardDrives,
+  Lightning,
+  ListMagnifyingGlass,
+  MagnifyingGlass,
+  MonitorPlay,
+  Power,
+  ShieldCheck,
+  Sparkle,
+  Stack,
+  WarningOctagon,
+  ArrowsClockwise,
+  Plug,
+  PlugsConnected,
+  Plugs,
+  Brain,
+  Terminal,
+  Memory,
+  GameController,
+  Wrench,
+  ListChecks,
+  Eye,
+  X,
+  CaretRight,
+} from "@phosphor-icons/react";
 
 const BACKEND_URL = process.env.REACT_APP_BACKEND_URL;
 const API = `${BACKEND_URL}/api`;
 
-const Home = () => {
-  const helloWorldApi = async () => {
-    try {
-      const response = await axios.get(`${API}/`);
-      console.log(response.data.message);
-    } catch (e) {
-      console.error(e, `errored out requesting / api`);
-    }
-  };
+const api = axios.create({ baseURL: API, timeout: 90000 });
 
-  useEffect(() => {
-    helloWorldApi();
-  }, []);
+/* -------------------------------------------------------------------------- */
+/* Utility components                                                         */
+/* -------------------------------------------------------------------------- */
+
+const SeverityPill = ({ severity }) => {
+  const sev = (severity || "info").toLowerCase();
+  const label = sev.toUpperCase();
+  return (
+    <span
+      data-testid={`severity-pill-${sev}`}
+      className={`px-2 py-[2px] text-[10px] font-bold tracking-[0.18em] font-mono border bg-sev-${sev} sev-${sev}`}
+      style={{ borderRadius: 2 }}
+    >
+      {label}
+    </span>
+  );
+};
+
+const Overline = ({ children, icon: Icon, action }) => (
+  <div className="flex items-center justify-between mb-3">
+    <div className="flex items-center gap-2 overline">
+      {Icon && <Icon size={12} weight="bold" />}
+      <span>{children}</span>
+    </div>
+    {action}
+  </div>
+);
+
+const StatTile = ({ label, value, sub, accent = "var(--accent)", testid }) => (
+  <div className="card-flat p-4" data-testid={testid}>
+    <div className="overline">{label}</div>
+    <div className="font-display text-3xl mt-2" style={{ color: accent }}>
+      {value}
+    </div>
+    {sub && <div className="text-xs mt-1" style={{ color: "var(--text-1)" }}>{sub}</div>}
+  </div>
+);
+
+const Bar = ({ value = 0, color }) => (
+  <div className="w-full h-1.5 mt-2" style={{ background: "var(--bg-2)" }}>
+    <div
+      className="h-full transition-all duration-500"
+      style={{
+        width: `${Math.min(100, Math.max(0, value))}%`,
+        background: color || "var(--accent)",
+      }}
+    />
+  </div>
+);
+
+/* -------------------------------------------------------------------------- */
+/* Header                                                                     */
+/* -------------------------------------------------------------------------- */
+const Header = ({ agent, score, onRefresh, onSeed }) => {
+  const connected = agent?.connected;
+  return (
+    <header
+      data-testid="app-header"
+      className="sticky top-0 z-50 w-full"
+      style={{ background: "var(--header)", borderBottom: "1px solid var(--header-edge)" }}
+    >
+      <div className="px-6 py-3 flex items-center gap-6">
+        <div className="flex items-center gap-3">
+          <div
+            className="w-9 h-9 flex items-center justify-center"
+            style={{
+              background: "var(--bg-0)",
+              border: "1px solid var(--accent)",
+              borderRadius: 2,
+            }}
+          >
+            <ShieldCheck size={20} weight="duotone" color="var(--accent)" />
+          </div>
+          <div>
+            <div className="font-display font-black text-lg leading-none glow-text" style={{ color: "var(--accent)" }}>
+              SysSentry<span style={{ color: "var(--text-0)" }}>·AI</span>
+            </div>
+            <div className="overline mt-1" style={{ color: "rgba(229,236,233,0.6)" }}>
+              Windows Diagnostic Console
+            </div>
+          </div>
+        </div>
+
+        <div className="flex-1" />
+
+        <div
+          className="hidden md:flex items-center gap-2 px-3 py-1.5"
+          style={{ background: "rgba(0,0,0,0.25)", border: "1px solid var(--header-edge)", borderRadius: 2 }}
+          data-testid="agent-status-pill"
+        >
+          <span className={`pulse-dot ${connected ? "" : "off"}`} />
+          <span className="font-mono text-[11px] tracking-[0.14em]" style={{ color: connected ? "var(--accent)" : "var(--text-1)" }}>
+            HELPER AGENT · {connected ? "ONLINE" : "OFFLINE"}
+          </span>
+          {agent?.hostname && (
+            <span className="font-mono text-[11px]" style={{ color: "var(--text-1)" }}>
+              · {agent.hostname}
+            </span>
+          )}
+        </div>
+
+        {score != null && (
+          <div className="hidden md:flex items-center gap-3 px-3 py-1.5" style={{ background: "rgba(0,0,0,0.25)", border: "1px solid var(--header-edge)", borderRadius: 2 }}>
+            <span className="overline" style={{ color: "rgba(229,236,233,0.7)" }}>Health</span>
+            <span data-testid="health-score-header" className="font-display font-black text-xl" style={{ color: scoreColor(score) }}>
+              {score}
+            </span>
+          </div>
+        )}
+
+        <button data-testid="seed-demo-btn" onClick={onSeed} className="btn secondary">
+          <Sparkle size={14} weight="bold" /> Demo Data
+        </button>
+        <button data-testid="refresh-btn" onClick={onRefresh} className="btn">
+          <ArrowsClockwise size={14} weight="bold" /> Refresh
+        </button>
+      </div>
+    </header>
+  );
+};
+
+const scoreColor = (s) => {
+  if (s == null) return "var(--text-1)";
+  if (s >= 85) return "var(--accent)";
+  if (s >= 70) return "#9DEEC1";
+  if (s >= 50) return "var(--warn)";
+  return "var(--crit)";
+};
+
+/* -------------------------------------------------------------------------- */
+/* Sidebar nav                                                                */
+/* -------------------------------------------------------------------------- */
+const NAV = [
+  { key: "overview",  label: "Overview",   icon: Gauge },
+  { key: "events",    label: "Event Logs", icon: ListMagnifyingGlass },
+  { key: "optimize",  label: "Optimize",   icon: Wrench },
+  { key: "specs",     label: "Spec Advisor", icon: GameController },
+  { key: "agent",     label: "Helper Agent", icon: Plug },
+];
+
+const Sidebar = ({ active, setActive }) => (
+  <aside
+    data-testid="sidebar"
+    className="hidden md:flex flex-col w-56 shrink-0 py-6 px-3 gap-1 border-r"
+    style={{ borderColor: "var(--border)", background: "var(--bg-0)", minHeight: "calc(100vh - 64px)" }}
+  >
+    <div className="overline px-3 mb-3">Console</div>
+    {NAV.map((n) => {
+      const Icon = n.icon;
+      const isActive = active === n.key;
+      return (
+        <button
+          key={n.key}
+          data-testid={`nav-${n.key}`}
+          onClick={() => setActive(n.key)}
+          className="flex items-center gap-3 px-3 py-2 text-left transition-all"
+          style={{
+            color: isActive ? "var(--accent)" : "var(--text-0)",
+            background: isActive ? "var(--accent-soft)" : "transparent",
+            borderLeft: `2px solid ${isActive ? "var(--accent)" : "transparent"}`,
+            fontFamily: "Chivo, sans-serif",
+            fontWeight: isActive ? 700 : 500,
+            fontSize: 13,
+            letterSpacing: "0.02em",
+          }}
+        >
+          <Icon size={16} weight={isActive ? "fill" : "regular"} />
+          {n.label}
+        </button>
+      );
+    })}
+    <div className="flex-1" />
+    <div className="px-3 py-3 mt-2" style={{ borderTop: "1px solid var(--border)" }}>
+      <div className="overline mb-2">Powered by</div>
+      <div className="flex items-center gap-2 text-xs font-mono" style={{ color: "var(--text-1)" }}>
+        <Brain size={14} weight="duotone" /> GPT-5.2 · Claude Sonnet 4.5
+      </div>
+    </div>
+  </aside>
+);
+
+/* -------------------------------------------------------------------------- */
+/* Overview                                                                   */
+/* -------------------------------------------------------------------------- */
+const Overview = ({ metrics, scoreData, eventsSummary, onJump }) => {
+  const cpu = metrics?.cpu || {};
+  const mem = metrics?.memory || {};
+  const disks = metrics?.disks || [];
+  const sc = scoreData?.score ?? null;
 
   return (
-    <div>
-      <header className="App-header">
-        <a
-          data-testid={HOME.emergentLink}
-          className="App-link"
-          href="https://emergent.sh"
-          target="_blank"
-          rel="noopener noreferrer"
-        >
-          <img src="https://avatars.githubusercontent.com/in/1201222?s=120&u=2686cf91179bbafbc7a71bfbc43004cf9ae1acea&v=4" />
-        </a>
-        <p className="mt-5">Building something incredible ~!</p>
-      </header>
+    <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 lg:gap-6">
+      {/* Health */}
+      <div className="card p-5 lg:col-span-1 scan-line" data-testid="overview-health-card">
+        <Overline icon={ShieldCheck}>System Health</Overline>
+        <div className="flex items-center gap-5">
+          <div className="gauge w-28 h-28" style={{ "--val": sc ?? 0, "--color": scoreColor(sc) }}>
+            <div className="gauge-inner">
+              <div className="font-display font-black text-3xl glow-text" style={{ color: scoreColor(sc) }}>
+                {sc ?? "—"}
+              </div>
+              <div className="overline">/100</div>
+            </div>
+          </div>
+          <div className="flex-1">
+            <div className="text-sm font-display font-bold uppercase tracking-[0.18em]" style={{ color: scoreColor(sc) }}>
+              {scoreData?.status || "—"}
+            </div>
+            <ul className="mt-3 space-y-1 text-xs scroll max-h-28 overflow-auto pr-2" style={{ color: "var(--text-1)" }}>
+              {(scoreData?.factors || []).slice(0, 6).map((f, i) => (
+                <li key={i} className="flex justify-between gap-2">
+                  <span>· {f.name}</span>
+                  <span className="font-mono sev-warning">{f.delta}</span>
+                </li>
+              ))}
+              {(!scoreData?.factors || scoreData.factors.length === 0) && (
+                <li style={{ color: "var(--text-2)" }}>No issues detected.</li>
+              )}
+            </ul>
+          </div>
+        </div>
+      </div>
+
+      {/* CPU / Memory */}
+      <div className="card p-5" data-testid="overview-cpu-card">
+        <Overline icon={Cpu}>CPU</Overline>
+        <div className="font-display text-2xl truncate" title={cpu.name}>
+          {cpu.name || "—"}
+        </div>
+        <div className="text-xs mt-1" style={{ color: "var(--text-1)" }}>
+          {cpu.cores ? `${cpu.cores}c / ${cpu.threads}t` : "—"} ·{" "}
+          {cpu.frequency_mhz ? `${(cpu.frequency_mhz / 1000).toFixed(2)} GHz` : ""}
+        </div>
+        <div className="flex items-baseline justify-between mt-4">
+          <span className="overline">Usage</span>
+          <span className="font-mono text-lg" style={{ color: cpu.usage_percent > 80 ? "var(--crit)" : "var(--accent)" }}>
+            {cpu.usage_percent != null ? `${cpu.usage_percent.toFixed(1)}%` : "—"}
+          </span>
+        </div>
+        <Bar value={cpu.usage_percent || 0} color={cpu.usage_percent > 80 ? "var(--crit)" : "var(--accent)"} />
+
+        <div className="divider-h my-4" />
+
+        <Overline icon={Memory}>Memory</Overline>
+        <div className="flex items-baseline justify-between">
+          <span className="font-mono text-lg" style={{ color: mem.used_percent > 85 ? "var(--crit)" : "var(--accent)" }}>
+            {mem.used_percent != null ? `${mem.used_percent.toFixed(0)}%` : "—"}
+          </span>
+          <span className="text-xs" style={{ color: "var(--text-1)" }}>
+            {mem.available_gb != null ? `${mem.available_gb.toFixed(1)} / ${mem.total_gb?.toFixed(1)} GB free` : "—"}
+          </span>
+        </div>
+        <Bar value={mem.used_percent || 0} color={mem.used_percent > 85 ? "var(--crit)" : "var(--accent)"} />
+      </div>
+
+      {/* Disks + GPU */}
+      <div className="card p-5" data-testid="overview-disks-card">
+        <Overline icon={HardDrives}>Storage</Overline>
+        <div className="space-y-3">
+          {disks.length === 0 && (
+            <div className="text-xs" style={{ color: "var(--text-2)" }}>No disk data yet.</div>
+          )}
+          {disks.map((d) => (
+            <div key={d.mount}>
+              <div className="flex justify-between text-xs">
+                <span className="font-mono">{d.mount}</span>
+                <span className="font-mono" style={{ color: d.used_percent > 85 ? "var(--crit)" : "var(--text-0)" }}>
+                  {d.used_percent.toFixed(0)}% · {d.free_gb.toFixed(0)} GB free
+                </span>
+              </div>
+              <Bar value={d.used_percent} color={d.used_percent > 85 ? "var(--crit)" : d.used_percent > 70 ? "var(--warn)" : "var(--accent)"} />
+            </div>
+          ))}
+        </div>
+        <div className="divider-h my-4" />
+        <Overline icon={CircuitBoard}>GPU</Overline>
+        <div className="text-sm font-display">
+          {metrics?.gpu?.name || "—"}
+        </div>
+        <div className="text-xs mt-1" style={{ color: "var(--text-1)" }}>
+          {metrics?.gpu?.vram_gb ? `${metrics.gpu.vram_gb.toFixed(1)} GB VRAM` : ""}
+        </div>
+      </div>
+
+      {/* Event summary tiles */}
+      <div className="lg:col-span-3 grid grid-cols-2 md:grid-cols-4 gap-4">
+        <StatTile testid="tile-critical" label="Critical · 24h" value={eventsSummary.critical} sub="reboots, hardware, BSOD" accent="var(--crit)" />
+        <StatTile testid="tile-error" label="Errors · 24h" value={eventsSummary.error} sub="crashes, services" accent="#FF6B5A" />
+        <StatTile testid="tile-warning" label="Warnings · 24h" value={eventsSummary.warning} sub="permissions, network" accent="var(--warn)" />
+        <StatTile testid="tile-info" label="Info Events" value={eventsSummary.info} sub="installs, updates" accent="var(--info)" />
+      </div>
+
+      {/* Quick actions */}
+      <div className="lg:col-span-3 card p-5" data-testid="overview-quick-actions">
+        <Overline icon={Lightning}>Quick Actions</Overline>
+        <div className="flex flex-wrap gap-3">
+          <button data-testid="qa-events" className="btn secondary" onClick={() => onJump("events")}>
+            <ListMagnifyingGlass size={14} /> View Event Logs
+          </button>
+          <button data-testid="qa-optimize" className="btn secondary" onClick={() => onJump("optimize")}>
+            <Wrench size={14} /> Run AI Optimization
+          </button>
+          <button data-testid="qa-specs" className="btn secondary" onClick={() => onJump("specs")}>
+            <GameController size={14} /> Spec Advisor
+          </button>
+          <button data-testid="qa-agent" className="btn secondary" onClick={() => onJump("agent")}>
+            <Plug size={14} /> Connect Helper Agent
+          </button>
+        </div>
+      </div>
     </div>
   );
 };
 
-function App() {
+/* -------------------------------------------------------------------------- */
+/* Event Logs                                                                 */
+/* -------------------------------------------------------------------------- */
+const EventsView = ({ events, refresh, onDiagnose, diagnosing, provider, setProvider }) => {
+  const [severity, setSeverity] = useState("all");
+  const [logName, setLogName] = useState("all");
+  const [search, setSearch] = useState("");
+  const [selected, setSelected] = useState(null);
+
+  const filtered = useMemo(() => {
+    return events.filter((e) => {
+      if (severity !== "all" && e.severity_bucket !== severity) return false;
+      if (logName !== "all" && e.log_name !== logName) return false;
+      if (search) {
+        const s = search.toLowerCase();
+        if (
+          !e.message.toLowerCase().includes(s) &&
+          !e.source.toLowerCase().includes(s) &&
+          !String(e.event_id).includes(s)
+        )
+          return false;
+      }
+      return true;
+    });
+  }, [events, severity, logName, search]);
+
+  const open = (ev) => setSelected(ev);
+
   return (
-    <div className="App">
-      <BrowserRouter>
-        <Routes>
-          <Route path="/" element={<Home />}>
-            <Route index element={<Home />} />
-          </Route>
-        </Routes>
-      </BrowserRouter>
+    <div className="grid grid-cols-1 lg:grid-cols-5 gap-4 lg:gap-6">
+      <div className="lg:col-span-3 card p-5" data-testid="events-list-card">
+        <Overline icon={ListMagnifyingGlass} action={
+          <button className="btn ghost" data-testid="events-refresh" onClick={refresh}>
+            <ArrowsClockwise size={12} /> Refresh
+          </button>
+        }>
+          Live Event Stream
+        </Overline>
+
+        <div className="flex flex-wrap gap-2 mb-4">
+          <div className="relative">
+            <MagnifyingGlass size={14} className="absolute left-3 top-1/2 -translate-y-1/2" color="var(--text-2)" />
+            <input
+              data-testid="events-search-input"
+              className="input pl-8 w-56"
+              placeholder="search message / event id / source"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+            />
+          </div>
+          <select data-testid="events-severity-select" className="select" value={severity} onChange={(e) => setSeverity(e.target.value)}>
+            <option value="all">All Severities</option>
+            <option value="critical">Critical</option>
+            <option value="error">Error</option>
+            <option value="warning">Warning</option>
+            <option value="info">Info</option>
+          </select>
+          <select data-testid="events-log-select" className="select" value={logName} onChange={(e) => setLogName(e.target.value)}>
+            <option value="all">All Logs</option>
+            <option value="System">System</option>
+            <option value="Application">Application</option>
+            <option value="Security">Security</option>
+          </select>
+        </div>
+
+        <div className="scroll overflow-auto" style={{ maxHeight: "62vh" }}>
+          {filtered.length === 0 && (
+            <div className="text-center py-10" style={{ color: "var(--text-2)" }}>
+              No events match your filters. Connect the helper agent or load demo data.
+            </div>
+          )}
+          <ul className="space-y-2" data-testid="events-list">
+            {filtered.map((e) => (
+              <li
+                key={e.id}
+                data-testid={`event-row-${e.id}`}
+                onClick={() => open(e)}
+                className={`row-enter cursor-pointer p-3 border bg-sev-${e.severity_bucket} transition-all`}
+                style={{ borderRadius: 2 }}
+              >
+                <div className="flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-3 min-w-0">
+                    <SeverityPill severity={e.severity_bucket} />
+                    <span className="font-mono text-[11px]" style={{ color: "var(--text-1)" }}>
+                      {new Date(e.time_created).toLocaleString()}
+                    </span>
+                    <span className="kbd">{e.log_name}</span>
+                    <span className="kbd">EID {e.event_id}</span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    {e.diagnosis && <span className="overline sev-success">AI ✓</span>}
+                    <CaretRight size={14} color="var(--text-2)" />
+                  </div>
+                </div>
+                <div className="mt-2 font-display font-bold text-sm truncate">{e.source}</div>
+                <div className="mt-1 text-xs line-clamp-2" style={{ color: "var(--text-1)" }}>{e.message}</div>
+              </li>
+            ))}
+          </ul>
+        </div>
+      </div>
+
+      {/* Detail panel */}
+      <div className="lg:col-span-2 card p-5" data-testid="event-detail-panel">
+        {!selected && (
+          <div className="h-full min-h-[300px] flex flex-col items-center justify-center text-center" style={{ color: "var(--text-2)" }}>
+            <Eye size={32} weight="duotone" />
+            <div className="mt-3 overline">Select an event</div>
+            <p className="mt-2 text-sm max-w-xs">
+              Click any event on the left to see the AI-translated explanation and
+              recommended fix.
+            </p>
+          </div>
+        )}
+
+        {selected && (
+          <EventDetail
+            ev={selected}
+            close={() => setSelected(null)}
+            onDiagnose={(provider) => onDiagnose(selected.id, provider)}
+            diagnosing={diagnosing === selected.id}
+            provider={provider}
+            setProvider={setProvider}
+          />
+        )}
+      </div>
+    </div>
+  );
+};
+
+const EventDetail = ({ ev, close, onDiagnose, diagnosing, provider, setProvider }) => {
+  return (
+    <div>
+      <div className="flex items-start justify-between gap-3">
+        <div className="min-w-0">
+          <Overline icon={WarningOctagon}>Event Detail</Overline>
+          <div className="font-display font-bold text-base">{ev.source}</div>
+          <div className="mt-1 flex items-center gap-2 flex-wrap">
+            <SeverityPill severity={ev.severity_bucket} />
+            <span className="kbd">{ev.log_name}</span>
+            <span className="kbd">EID {ev.event_id}</span>
+            <span className="font-mono text-[11px]" style={{ color: "var(--text-1)" }}>
+              {new Date(ev.time_created).toLocaleString()}
+            </span>
+          </div>
+        </div>
+        <button className="btn ghost" data-testid="event-detail-close" onClick={close}>
+          <X size={14} />
+        </button>
+      </div>
+
+      <div className="mt-4 p-3 font-mono text-[11px] scroll overflow-auto" style={{
+        background: "var(--bg-2)", border: "1px solid var(--border)", borderRadius: 2, maxHeight: 160, whiteSpace: "pre-wrap"
+      }}>
+        {ev.message}
+      </div>
+
+      <div className="divider-h my-4" />
+
+      <Overline icon={Brain}>AI Diagnosis</Overline>
+
+      <div className="flex items-center gap-2 mb-3">
+        <select data-testid="diagnose-provider-select" className="select" value={provider} onChange={(e) => setProvider(e.target.value)}>
+          <option value="openai">GPT-5.2 (OpenAI)</option>
+          <option value="anthropic">Claude Sonnet 4.5</option>
+        </select>
+        <button
+          className="btn"
+          data-testid="diagnose-btn"
+          disabled={diagnosing}
+          onClick={() => onDiagnose(provider)}
+        >
+          {diagnosing ? <><Sparkle size={14} /> Diagnosing…</> : <><Sparkle size={14} /> Translate & Diagnose</>}
+        </button>
+      </div>
+
+      {ev.diagnosis ? (
+        <div className="space-y-4">
+          <div>
+            <div className="overline mb-1">Plain English</div>
+            <div className="text-sm">{ev.diagnosis.plain_english}</div>
+          </div>
+          <div>
+            <div className="overline mb-1">Likely Cause</div>
+            <div className="text-sm" style={{ color: "var(--text-1)" }}>{ev.diagnosis.likely_cause}</div>
+          </div>
+          <div>
+            <div className="overline mb-1">Recommended Actions</div>
+            <ol className="space-y-2 mt-1">
+              {(ev.diagnosis.recommended_actions || []).map((a, i) => (
+                <li key={i} className="flex gap-3 text-sm">
+                  <span className="font-mono sev-success">{String(i + 1).padStart(2, "0")}</span>
+                  <span>{a}</span>
+                </li>
+              ))}
+            </ol>
+          </div>
+          {(ev.diagnosis.references || []).length > 0 && (
+            <div>
+              <div className="overline mb-1">References</div>
+              <ul className="space-y-1">
+                {ev.diagnosis.references.map((r, i) => (
+                  <li key={i} className="text-xs font-mono" style={{ color: "var(--text-1)" }}>{r}</li>
+                ))}
+              </ul>
+            </div>
+          )}
+          <div className="text-[10px] font-mono" style={{ color: "var(--text-2)" }}>
+            {ev.diagnosis.model_used} · {new Date(ev.diagnosis.generated_at).toLocaleString()}
+          </div>
+        </div>
+      ) : (
+        <div className="text-xs" style={{ color: "var(--text-2)" }}>
+          No diagnosis yet. Click <span className="kbd">Translate & Diagnose</span> to ask the AI to explain this
+          in plain English and recommend a fix.
+        </div>
+      )}
+    </div>
+  );
+};
+
+/* -------------------------------------------------------------------------- */
+/* Optimize                                                                   */
+/* -------------------------------------------------------------------------- */
+const OptimizeView = ({ provider, setProvider }) => {
+  const [focus, setFocus] = useState("all");
+  const [data, setData] = useState(null);
+  const [loading, setLoading] = useState(false);
+  const [err, setErr] = useState(null);
+
+  const run = async () => {
+    setLoading(true);
+    setErr(null);
+    setData(null);
+    try {
+      const r = await api.post("/optimize/recommend", { provider, focus });
+      setData(r.data);
+    } catch (e) {
+      setErr(e?.response?.data?.detail || e.message);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  return (
+    <div className="grid grid-cols-1 lg:grid-cols-5 gap-4 lg:gap-6">
+      <div className="lg:col-span-2 card p-5">
+        <Overline icon={Wrench}>AI Optimization Engine</Overline>
+        <p className="text-sm mt-1" style={{ color: "var(--text-1)" }}>
+          The AI inspects your latest system snapshot and produces safe tuning
+          recommendations across disk cleanup, startup programs, services,
+          memory/CPU hogs, and general performance.
+        </p>
+
+        <div className="mt-5 space-y-3">
+          <div>
+            <div className="overline mb-1">Focus Area</div>
+            <select data-testid="optimize-focus-select" className="select w-full" value={focus} onChange={(e) => setFocus(e.target.value)}>
+              <option value="all">Everything</option>
+              <option value="disk">Disk cleanup</option>
+              <option value="startup">Startup programs</option>
+              <option value="services">Windows services</option>
+              <option value="memory">Memory & CPU hogs</option>
+            </select>
+          </div>
+          <div>
+            <div className="overline mb-1">AI Model</div>
+            <select data-testid="optimize-provider-select" className="select w-full" value={provider} onChange={(e) => setProvider(e.target.value)}>
+              <option value="openai">GPT-5.2 (OpenAI)</option>
+              <option value="anthropic">Claude Sonnet 4.5</option>
+            </select>
+          </div>
+          <button data-testid="optimize-run-btn" className="btn w-full justify-center" onClick={run} disabled={loading}>
+            <Lightning size={14} />
+            {loading ? "Analyzing…" : "Generate Recommendations"}
+          </button>
+        </div>
+
+        {err && <div className="mt-4 text-xs sev-error">{err}</div>}
+      </div>
+
+      <div className="lg:col-span-3 card p-5" data-testid="optimize-results">
+        <Overline icon={ListChecks}>Recommendations</Overline>
+        {!data && !loading && (
+          <div className="py-10 text-center text-sm" style={{ color: "var(--text-2)" }}>
+            Run the optimizer to see AI-curated safe tweaks for your system.
+          </div>
+        )}
+        {loading && (
+          <div className="py-12 text-center scan-line" style={{ minHeight: 220 }}>
+            <Sparkle size={28} weight="duotone" color="var(--accent)" />
+            <div className="overline mt-3">Analyzing system…</div>
+          </div>
+        )}
+        {data && (
+          <div>
+            <div className="text-sm" style={{ color: "var(--text-0)" }}>{data.summary}</div>
+            <div className="text-[10px] font-mono mt-1" style={{ color: "var(--text-2)" }}>
+              {data.model_used} · {new Date(data.generated_at).toLocaleString()}
+            </div>
+            <div className="mt-5 space-y-5 scroll overflow-auto pr-2" style={{ maxHeight: "60vh" }}>
+              {(data.categories || []).map((cat, i) => (
+                <div key={i}>
+                  <div className="font-display font-bold uppercase text-sm tracking-[0.18em] sev-success">
+                    {cat.name}
+                  </div>
+                  <ul className="mt-2 space-y-2">
+                    {(cat.recommendations || []).map((r, j) => (
+                      <li key={j} className="p-3" style={{ background: "var(--bg-2)", border: "1px solid var(--border)", borderRadius: 2 }}>
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="font-display font-bold text-sm">{r.title}</div>
+                          <div className="flex items-center gap-2">
+                            <RiskPill risk={r.risk} />
+                            {r.estimated_gain && (
+                              <span className="overline sev-success">{r.estimated_gain}</span>
+                            )}
+                          </div>
+                        </div>
+                        <div className="text-xs mt-1" style={{ color: "var(--text-1)" }}>{r.why}</div>
+                        <div className="text-xs mt-2 font-mono" style={{ color: "var(--text-0)" }}>{r.how}</div>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};
+
+const RiskPill = ({ risk }) => {
+  const r = (risk || "low").toLowerCase();
+  const map = { low: "info", medium: "warning", high: "critical" };
+  return <SeverityPill severity={map[r] || "info"} />;
+};
+
+/* -------------------------------------------------------------------------- */
+/* Specs Advisor                                                              */
+/* -------------------------------------------------------------------------- */
+const SpecAdvisor = ({ provider, setProvider }) => {
+  const [name, setName] = useState("");
+  const [type, setType] = useState("game");
+  const [notes, setNotes] = useState("");
+  const [data, setData] = useState(null);
+  const [loading, setLoading] = useState(false);
+  const [err, setErr] = useState(null);
+
+  const run = async () => {
+    if (!name.trim()) return;
+    setLoading(true); setErr(null); setData(null);
+    try {
+      const r = await api.post("/specs/advisor", {
+        provider, program_name: name, program_type: type, notes,
+      });
+      setData(r.data);
+    } catch (e) {
+      setErr(e?.response?.data?.detail || e.message);
+    } finally { setLoading(false); }
+  };
+
+  const verdictColor = {
+    can_run_great: "var(--accent)",
+    can_run_well: "#9DEEC1",
+    can_run_with_tweaks: "var(--warn)",
+    not_recommended: "var(--crit)",
+  }[data?.verdict] || "var(--text-1)";
+
+  return (
+    <div className="grid grid-cols-1 lg:grid-cols-5 gap-4 lg:gap-6">
+      <div className="lg:col-span-2 card p-5">
+        <Overline icon={GameController}>Game & Program Spec Advisor</Overline>
+        <p className="text-sm mt-1" style={{ color: "var(--text-1)" }}>
+          Tell SysSentry what you want to run. The AI compares it to your hardware and
+          recommends safe settings.
+        </p>
+        <div className="mt-5 space-y-3">
+          <div>
+            <div className="overline mb-1">Program / Game</div>
+            <input data-testid="specs-name-input" className="input w-full" placeholder="e.g. Cyberpunk 2077, Blender, DaVinci Resolve" value={name} onChange={(e) => setName(e.target.value)} />
+          </div>
+          <div>
+            <div className="overline mb-1">Type</div>
+            <select data-testid="specs-type-select" className="select w-full" value={type} onChange={(e) => setType(e.target.value)}>
+              <option value="game">Game</option>
+              <option value="app">Application</option>
+            </select>
+          </div>
+          <div>
+            <div className="overline mb-1">Notes (optional)</div>
+            <textarea data-testid="specs-notes-input" className="input w-full" rows={3} placeholder="e.g. competitive multiplayer, prefer 120 fps over visuals" value={notes} onChange={(e) => setNotes(e.target.value)} />
+          </div>
+          <div>
+            <div className="overline mb-1">AI Model</div>
+            <select data-testid="specs-provider-select" className="select w-full" value={provider} onChange={(e) => setProvider(e.target.value)}>
+              <option value="openai">GPT-5.2 (OpenAI)</option>
+              <option value="anthropic">Claude Sonnet 4.5</option>
+            </select>
+          </div>
+          <button data-testid="specs-run-btn" className="btn w-full justify-center" disabled={loading || !name.trim()} onClick={run}>
+            <Lightning size={14} /> {loading ? "Analyzing…" : "Get Recommended Settings"}
+          </button>
+          {err && <div className="text-xs sev-error">{err}</div>}
+        </div>
+      </div>
+
+      <div className="lg:col-span-3 card p-5" data-testid="specs-results">
+        <Overline icon={MonitorPlay}>Verdict</Overline>
+        {!data && !loading && (
+          <div className="py-10 text-center text-sm" style={{ color: "var(--text-2)" }}>
+            Enter a program and hit <span className="kbd">Get Recommended Settings</span>.
+          </div>
+        )}
+        {loading && (
+          <div className="py-12 text-center scan-line" style={{ minHeight: 220 }}>
+            <Sparkle size={28} weight="duotone" color="var(--accent)" />
+            <div className="overline mt-3">Analyzing compatibility…</div>
+          </div>
+        )}
+        {data && (
+          <div className="scroll overflow-auto pr-2" style={{ maxHeight: "62vh" }}>
+            <div className="flex items-center justify-between gap-2">
+              <div className="font-display font-black text-2xl">{data.program_name}</div>
+              <div className="font-display font-bold uppercase tracking-[0.18em]" style={{ color: verdictColor }}>
+                {(data.verdict || "—").replaceAll("_", " ")}
+              </div>
+            </div>
+            <div className="text-sm mt-2" style={{ color: "var(--text-1)" }}>{data.summary}</div>
+
+            {data.recommended_settings && (
+              <div className="mt-5 grid grid-cols-2 md:grid-cols-4 gap-3">
+                <SettingTile label="Resolution" value={data.recommended_settings.resolution} />
+                <SettingTile label="Preset" value={data.recommended_settings.preset} />
+                <SettingTile label="FPS Target" value={data.recommended_settings.framerate_target} />
+                <SettingTile label="Notes" value={data.recommended_settings.notes} />
+              </div>
+            )}
+
+            {data.per_setting?.length > 0 && (
+              <div className="mt-5">
+                <div className="overline mb-2">Per-setting tuning</div>
+                <ul className="space-y-2">
+                  {data.per_setting.map((s, i) => (
+                    <li key={i} className="p-3" style={{ background: "var(--bg-2)", border: "1px solid var(--border)", borderRadius: 2 }}>
+                      <div className="flex justify-between gap-2">
+                        <span className="font-display font-bold text-sm">{s.name}</span>
+                        <span className="font-mono text-sm sev-success">{s.value}</span>
+                      </div>
+                      <div className="text-xs mt-1" style={{ color: "var(--text-1)" }}>{s.reason}</div>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            {data.bottlenecks?.length > 0 && (
+              <div className="mt-5">
+                <div className="overline mb-2 sev-warning">Bottlenecks</div>
+                <ul className="space-y-1 text-sm">
+                  {data.bottlenecks.map((b, i) => <li key={i}>· {b}</li>)}
+                </ul>
+              </div>
+            )}
+
+            {data.upgrade_suggestions?.length > 0 && (
+              <div className="mt-5">
+                <div className="overline mb-2">Upgrade ideas</div>
+                <ul className="space-y-1 text-sm">
+                  {data.upgrade_suggestions.map((u, i) => <li key={i} style={{ color: "var(--text-1)" }}>· {u}</li>)}
+                </ul>
+              </div>
+            )}
+
+            <div className="text-[10px] font-mono mt-5" style={{ color: "var(--text-2)" }}>
+              {data.model_used} · {new Date(data.generated_at).toLocaleString()}
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};
+
+const SettingTile = ({ label, value }) => (
+  <div className="p-3" style={{ background: "var(--bg-2)", border: "1px solid var(--border)", borderRadius: 2 }}>
+    <div className="overline">{label}</div>
+    <div className="mt-1 font-display font-bold text-sm">{value || "—"}</div>
+  </div>
+);
+
+/* -------------------------------------------------------------------------- */
+/* Helper Agent setup                                                         */
+/* -------------------------------------------------------------------------- */
+const AgentSetup = ({ agent, refresh }) => {
+  return (
+    <div className="grid grid-cols-1 lg:grid-cols-5 gap-4 lg:gap-6">
+      <div className="lg:col-span-3 card p-5">
+        <Overline icon={Plug}>Connect Your Windows PC</Overline>
+        <p className="text-sm mt-1" style={{ color: "var(--text-1)" }}>
+          SysSentry reads your Event Logs through the official <span className="kbd">win32evtlog</span> Windows API.
+          A tiny Python script runs on your PC, polls new events every 30 seconds, and posts them here. Nothing
+          is read from your files — only event-log metadata + system metrics.
+        </p>
+
+        <div className="mt-5">
+          <div className="overline mb-1">1 · Install requirements</div>
+          <pre className="font-mono text-xs p-3 scroll overflow-auto" style={{ background: "var(--bg-2)", border: "1px solid var(--border)", borderRadius: 2 }}>
+{`pip install pywin32 psutil wmi requests`}
+          </pre>
+        </div>
+
+        <div className="mt-4">
+          <div className="overline mb-1">2 · Point the agent at this backend</div>
+          <pre className="font-mono text-xs p-3 scroll overflow-auto" style={{ background: "var(--bg-2)", border: "1px solid var(--border)", borderRadius: 2 }}>
+{`$env:SYSSENTRY_URL = "${BACKEND_URL}"
+python syssentry_agent.py`}
+          </pre>
+        </div>
+
+        <div className="mt-4">
+          <div className="overline mb-1">3 · Confirm connection</div>
+          <p className="text-sm" style={{ color: "var(--text-1)" }}>
+            The header pill will turn green once a heartbeat arrives. New events appear in the
+            <span className="kbd"> Event Logs </span> tab in real time.
+          </p>
+        </div>
+
+        <div className="mt-5 flex items-center gap-3">
+          <a
+            data-testid="download-agent-script"
+            className="btn secondary"
+            href="/helper_agent/syssentry_agent.py"
+            download
+            onClick={(e) => {
+              // The script lives on the server filesystem, not as a static asset.
+              // Provide a copy-fallback if the browser hits 404.
+            }}
+          >
+            <Terminal size={14} /> View helper script
+          </a>
+          <button className="btn" data-testid="agent-refresh-btn" onClick={refresh}>
+            <ArrowsClockwise size={14} /> Refresh Status
+          </button>
+        </div>
+      </div>
+
+      <div className="lg:col-span-2 card p-5">
+        <Overline icon={PlugsConnected}>Connection</Overline>
+        <div className="flex items-center gap-3 mt-2">
+          <span className={`pulse-dot ${agent?.connected ? "" : "off"}`} />
+          <span className="font-display font-bold text-lg" style={{ color: agent?.connected ? "var(--accent)" : "var(--text-1)" }}>
+            {agent?.connected ? "ONLINE" : "OFFLINE"}
+          </span>
+        </div>
+        <div className="mt-4 space-y-2 text-xs font-mono">
+          <Row label="HOSTNAME" value={agent?.hostname || "—"} />
+          <Row label="OS" value={agent?.os_version || "—"} />
+          <Row label="LAST SEEN" value={agent?.last_seen ? new Date(agent.last_seen).toLocaleString() : "—"} />
+          <Row label="DELAY" value={agent?.seconds_since_last_seen != null ? `${agent.seconds_since_last_seen.toFixed(0)}s` : "—"} />
+        </div>
+        <div className="divider-h my-4" />
+        <Overline icon={ShieldCheck}>Privacy</Overline>
+        <ul className="text-xs space-y-1" style={{ color: "var(--text-1)" }}>
+          <li>· Event log metadata + system metrics only.</li>
+          <li>· No file contents are uploaded.</li>
+          <li>· Stop anytime: just close the script.</li>
+        </ul>
+      </div>
+    </div>
+  );
+};
+
+const Row = ({ label, value }) => (
+  <div className="flex justify-between gap-2">
+    <span style={{ color: "var(--text-2)" }}>{label}</span>
+    <span className="text-right truncate max-w-[60%]" title={value}>{value}</span>
+  </div>
+);
+
+/* -------------------------------------------------------------------------- */
+/* Main App                                                                   */
+/* -------------------------------------------------------------------------- */
+function App() {
+  const [active, setActive] = useState("overview");
+  const [agent, setAgent] = useState(null);
+  const [metrics, setMetrics] = useState(null);
+  const [score, setScore] = useState(null);
+  const [events, setEvents] = useState([]);
+  const [diagnosing, setDiagnosing] = useState(null);
+  const [provider, setProvider] = useState("openai");
+
+  const fetchAll = useCallback(async () => {
+    try {
+      const [a, m, s, e] = await Promise.all([
+        api.get("/agent/status"),
+        api.get("/system/metrics"),
+        api.get("/system/score"),
+        api.get("/events", { params: { limit: 200 } }),
+      ]);
+      setAgent(a.data);
+      setMetrics(m.data || null);
+      setScore(s.data);
+      setEvents(e.data || []);
+    } catch (e) {
+      console.error("Failed to fetch", e);
+    }
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    const run = () => {
+      if (cancelled) return;
+      fetchAll();
+    };
+    const id = setTimeout(run, 0);
+    const t = setInterval(run, 15000);
+    return () => {
+      cancelled = true;
+      clearTimeout(id);
+      clearInterval(t);
+    };
+  }, [fetchAll]);
+
+  const seedDemo = async () => {
+    try {
+      await api.post("/seed/demo");
+      fetchAll();
+    } catch (e) {
+      console.error(e);
+    }
+  };
+
+  const eventsSummary = useMemo(() => {
+    const s = { critical: 0, error: 0, warning: 0, info: 0 };
+    const dayAgoMs = 24 * 60 * 60 * 1000;
+    let latest = 0;
+    for (const e of events) {
+      const t = new Date(e.time_created).getTime();
+      if (t > latest) latest = t;
+    }
+    const threshold = latest - dayAgoMs;
+    for (const e of events) {
+      const t = new Date(e.time_created).getTime();
+      if (t >= threshold && s[e.severity_bucket] != null) {
+        s[e.severity_bucket] += 1;
+      }
+    }
+    return s;
+  }, [events]);
+
+  const handleDiagnose = async (eventId, prov) => {
+    setDiagnosing(eventId);
+    try {
+      const r = await api.post(`/events/${eventId}/diagnose`, { provider: prov });
+      setEvents((prev) => prev.map((e) => (e.id === eventId ? r.data : e)));
+    } catch (e) {
+      console.error(e);
+      alert(`Diagnosis failed: ${e?.response?.data?.detail || e.message}`);
+    } finally {
+      setDiagnosing(null);
+    }
+  };
+
+  return (
+    <div className="min-h-screen flex flex-col">
+      <Header
+        agent={agent}
+        score={score?.score}
+        onRefresh={fetchAll}
+        onSeed={seedDemo}
+      />
+      <div className="flex flex-1">
+        <Sidebar active={active} setActive={setActive} />
+        <main className="flex-1 p-4 md:p-6 scroll overflow-auto" data-testid="main-content">
+          {active === "overview" && (
+            <Overview
+              metrics={metrics}
+              scoreData={score}
+              eventsSummary={eventsSummary}
+              onJump={setActive}
+            />
+          )}
+          {active === "events" && (
+            <EventsView
+              events={events}
+              refresh={fetchAll}
+              onDiagnose={handleDiagnose}
+              diagnosing={diagnosing}
+              provider={provider}
+              setProvider={setProvider}
+            />
+          )}
+          {active === "optimize" && (
+            <OptimizeView provider={provider} setProvider={setProvider} />
+          )}
+          {active === "specs" && (
+            <SpecAdvisor provider={provider} setProvider={setProvider} />
+          )}
+          {active === "agent" && <AgentSetup agent={agent} refresh={fetchAll} />}
+        </main>
+      </div>
     </div>
   );
 }
