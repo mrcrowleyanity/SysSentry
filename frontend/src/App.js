@@ -881,20 +881,33 @@ python syssentry_agent.py`}
           </p>
         </div>
 
-        <div className="mt-5 flex items-center gap-3">
+        <div className="mt-5 flex flex-wrap items-center gap-3">
           <a
             data-testid="download-agent-script"
-            className="btn secondary"
-            href="/helper_agent/syssentry_agent.py"
-            download
-            onClick={(e) => {
-              // The script lives on the server filesystem, not as a static asset.
-              // Provide a copy-fallback if the browser hits 404.
-            }}
+            className="btn"
+            href={`${API}/helper-agent/download`}
           >
-            <Terminal size={14} /> View helper script
+            <Terminal size={14} /> Download syssentry_agent.py
           </a>
-          <button className="btn" data-testid="agent-refresh-btn" onClick={refresh}>
+          <a
+            data-testid="view-agent-source"
+            className="btn secondary"
+            href={`${API}/helper-agent/source`}
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            <Eye size={14} /> View source
+          </a>
+          <a
+            data-testid="view-agent-readme"
+            className="btn secondary"
+            href={`${API}/helper-agent/readme`}
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            <ListChecks size={14} /> README
+          </a>
+          <button className="btn ghost" data-testid="agent-refresh-btn" onClick={refresh}>
             <ArrowsClockwise size={14} /> Refresh Status
           </button>
         </div>

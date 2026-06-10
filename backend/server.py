@@ -31,6 +31,7 @@ from typing import List, Optional
 
 from dotenv import load_dotenv
 from fastapi import APIRouter, FastAPI, HTTPException, Query
+from fastapi.responses import FileResponse, PlainTextResponse
 from motor.motor_asyncio import AsyncIOMotorClient
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.middleware.cors import CORSMiddleware
@@ -797,6 +798,38 @@ async def seed_demo():
         await db.events.insert_many(docs)
 
     return {"ok": True, "events": len(docs), "metrics_id": metrics["id"]}
+
+
+# ---------------------------------------------------------------------------
+# Helper agent download
+# ---------------------------------------------------------------------------
+HELPER_AGENT_PATH = (ROOT_DIR.parent / "helper_agent" / "syssentry_agent.py").resolve()
+HELPER_README_PATH = (ROOT_DIR.parent / "helper_agent" / "README.md").resolve()
+
+
+@api_router.get("/helper-agent/download")
+async def download_helper_agent():
+    if not HELPER_AGENT_PATH.exists():
+        raise HTTPException(status_code=404, detail="Helper agent script not found on server.")
+    return FileResponse(
+        path=str(HELPER_AGENT_PATH),
+        media_type="text/x-python",
+        filename="syssentry_agent.py",
+    )
+
+
+@api_router.get("/helper-agent/source", response_class=PlainTextResponse)
+async def view_helper_agent():
+    if not HELPER_AGENT_PATH.exists():
+        raise HTTPException(status_code=404, detail="Helper agent script not found on server.")
+    return PlainTextResponse(HELPER_AGENT_PATH.read_text(encoding="utf-8"), media_type="text/plain")
+
+
+@api_router.get("/helper-agent/readme", response_class=PlainTextResponse)
+async def view_helper_agent_readme():
+    if not HELPER_README_PATH.exists():
+        raise HTTPException(status_code=404, detail="Helper agent README not found on server.")
+    return PlainTextResponse(HELPER_README_PATH.read_text(encoding="utf-8"), media_type="text/markdown")
 
 
 # ---------------------------------------------------------------------------
