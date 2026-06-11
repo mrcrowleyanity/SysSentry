@@ -290,9 +290,14 @@ async def _llm_json(
     user_message: str,
     session_id: str,
 ) -> dict:
-    """Run a non-streaming LLM call and parse JSON output."""
-    from emergentintegrations.llm.chat import LlmChat, UserMessage
+    """Run a non-streaming LLM call and parse JSON output.
 
+    Strategy:
+      - If the user provided their own provider key (OPENAI_API_KEY / ANTHROPIC_API_KEY),
+        call that provider's official SDK directly. Works locally and in Emergent.
+      - Otherwise, fall back to the Emergent Universal Key via emergentintegrations
+        (only available inside the Emergent platform).
+    """
     api_key = _api_key_for(provider)
     if not api_key:
         raise HTTPException(
@@ -301,15 +306,15 @@ async def _llm_json(
                    "Set OPENAI_API_KEY / ANTHROPIC_API_KEY or EMERGENT_LLM_KEY in backend .env.",
         )
 
-    chat = LlmChat(
-        api_key=api_key,
-        session_id=session_id,
-        system_message=system_message,
-    ).with_model(provider, model)
+    source = _key_source(provider)
 
-    msg = UserMessage(text=user_message)
     try:
-        raw = await chat.send_message(msg)
+        if provider == "openai" and source != "emergent_universal":
+            text = await _call_openai_direct(api_key, model, system_message, user_message)
+        elif provider == "anthropic" and source != "emergent_universal":
+            text = await _call_anthropic_direct(api_key, model, system_message, user_message)
+        else:
+            text = await _call_emergent(api_key, provider, model, system_message, user_message, session_id)
     except HTTPException:
         raise
     except Exception as e:
@@ -321,7 +326,7 @@ async def _llm_json(
                 detail=(
                     f"{provider.title()} account has insufficient credit. "
                     f"Top up your {provider} billing or switch the provider dropdown to the other model. "
-                    f"(key source: {_key_source(provider)})"
+                    f"(key source: {source})"
                 ),
             ) from e
         if "invalid_api_key" in lower or "authentication" in lower or "401" in err_str:
@@ -330,14 +335,14 @@ async def _llm_json(
                 detail=(
                     f"{provider.title()} rejected the API key. "
                     f"Check your {provider.upper()}_API_KEY in backend .env. "
-                    f"(key source: {_key_source(provider)})"
+                    f"(key source: {source})"
                 ),
             ) from e
         raise HTTPException(
             status_code=502,
             detail=f"{provider} call failed: {err_str[:300]}",
         ) from e
-    text = raw if isinstance(raw, str) else getattr(raw, "content", str(raw))
+
     parsed = _parse_json_blob(text)
     if not parsed:
         raise HTTPException(
@@ -345,6 +350,62 @@ async def _llm_json(
             detail=f"LLM response was not valid JSON. Raw: {text[:300]}",
         )
     return parsed
+
+
+async def _call_openai_direct(api_key: str, model: str, system_message: str, user_message: str) -> str:
+    """Call OpenAI directly using the official SDK."""
+    from openai import AsyncOpenAI
+    client = AsyncOpenAI(api_key=api_key)
+    resp = await client.chat.completions.create(
+        model=model,
+        messages=[
+            {"role": "system", "content": system_message},
+            {"role": "user", "content": user_message},
+        ],
+    )
+    return resp.choices[0].message.content or ""
+
+
+async def _call_anthropic_direct(api_key: str, model: str, system_message: str, user_message: str) -> str:
+    """Call Anthropic directly using the official SDK."""
+    from anthropic import AsyncAnthropic
+    client = AsyncAnthropic(api_key=api_key)
+    resp = await client.messages.create(
+        model=model,
+        max_tokens=2048,
+        system=system_message,
+        messages=[{"role": "user", "content": user_message}],
+    )
+    parts = []
+    for block in resp.content:
+        text = getattr(block, "text", None)
+        if text:
+            parts.append(text)
+    return "\n".join(parts)
+
+
+async def _call_emergent(
+    api_key: str, provider: str, model: str, system_message: str, user_message: str, session_id: str
+) -> str:
+    """Call via Emergent Universal Key (only available on the Emergent platform)."""
+    try:
+        from emergentintegrations.llm.chat import LlmChat, UserMessage
+    except ImportError as e:
+        raise HTTPException(
+            status_code=500,
+            detail=(
+                "Emergent Universal Key is configured, but the `emergentintegrations` library "
+                "is not installed (it only runs on the Emergent platform). For local use, set "
+                "OPENAI_API_KEY or ANTHROPIC_API_KEY in backend/.env instead."
+            ),
+        ) from e
+    chat = LlmChat(
+        api_key=api_key,
+        session_id=session_id,
+        system_message=system_message,
+    ).with_model(provider, model)
+    raw = await chat.send_message(UserMessage(text=user_message))
+    return raw if isinstance(raw, str) else getattr(raw, "content", str(raw))
 
 
 # ---------------------------------------------------------------------------

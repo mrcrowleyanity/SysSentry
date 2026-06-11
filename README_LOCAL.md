@@ -100,8 +100,9 @@ Open three PowerShell windows in `C:\SysSentry`:
 cd backend
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
-pip install -r requirements.txt
+pip install -r requirements-local.txt
 ```
+> ℹ️ Use **`requirements-local.txt`** (NOT `requirements.txt`). The latter contains `emergentintegrations`, a private Emergent-platform package that doesn't exist on public PyPI. The local file installs the official `openai` and `anthropic` SDKs instead — same functionality.
 
 **Frontend:**
 ```powershell

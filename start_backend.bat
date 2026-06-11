@@ -9,7 +9,11 @@ if not exist ".venv\Scripts\activate.bat" (
     echo [SysSentry] First-time setup: creating Python virtual environment...
     python -m venv .venv || goto :err
     call .venv\Scripts\activate.bat
-    pip install -r requirements.txt || goto :err
+    if exist "requirements-local.txt" (
+        pip install -r requirements-local.txt || goto :err
+    ) else (
+        pip install -r requirements.txt || goto :err
+    )
 ) else (
     call .venv\Scripts\activate.bat
 )
