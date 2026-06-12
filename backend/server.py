@@ -1561,8 +1561,10 @@ async def agent_job_result(exec_id: str, payload: AgentCheckResultIn):
         success=payload.success,
         error=payload.error,
     )
-    # Try to complete the investigation if everything is in
-    await _maybe_complete_investigation(inv["job_id"])
+    # Kick off completion (which may trigger the LLM synthesis) in the background
+    # so the agent's POST returns immediately instead of blocking ~10-30s on the
+    # AI call. This prevents short-timeout agent clients from double-posting.
+    asyncio.create_task(_maybe_complete_investigation(inv["job_id"]))
     return {"ok": True}
 
 
