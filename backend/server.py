@@ -216,18 +216,18 @@ class EventOut(BaseModel):
 
 
 class DiagnoseRequest(BaseModel):
-    provider: str = "openai"  # "openai" or "anthropic"
+    provider: str = "anthropic"  # ignored — Anthropic is the only provider (Tier 2 brief)
     model: Optional[str] = None  # default per provider
 
 
 class OptimizeRequest(BaseModel):
-    provider: str = "openai"
+    provider: str = "anthropic"  # ignored
     model: Optional[str] = None
     focus: Optional[str] = None  # disk|startup|services|memory|all
 
 
 class SpecAdvisorRequest(BaseModel):
-    provider: str = "openai"
+    provider: str = "anthropic"  # ignored
     model: Optional[str] = None
     program_name: str
     program_type: str = "game"  # game|app
@@ -1591,7 +1591,7 @@ async def agent_jobs(hostname: str = Query(...), limit: int = Query(20, le=50)):
     cur = db.investigations.find(
         {"hostname": hostname, "status": {"$in": ["running", "planning"]}, "checks.status": "pending"},
         {"_id": 0, "job_id": 1, "event_id": 1, "checks": 1},
-    )
+    ).sort("created_at", -1)
     async for inv in cur:
         for c in inv.get("checks", []):
             if c["status"] == "pending" and c["runs_on"] == "agent":
@@ -1609,7 +1609,7 @@ async def agent_jobs(hostname: str = Query(...), limit: int = Query(20, le=50)):
     cur = db.hardware_scans.find(
         {"hostname": hostname, "status": "running", "checks.status": "pending"},
         {"_id": 0, "id": 1, "checks": 1},
-    )
+    ).sort("created_at", -1)
     async for scan in cur:
         for c in scan.get("checks", []):
             if c["status"] == "pending" and c["runs_on"] == "agent":
