@@ -31,6 +31,10 @@ import {
   Eye,
   X,
   CaretRight,
+  Detective,
+  CheckCircle,
+  XCircle,
+  CircleNotch,
 } from "@phosphor-icons/react";
 
 const BACKEND_URL = process.env.REACT_APP_BACKEND_URL;
@@ -355,11 +359,18 @@ const Overview = ({ metrics, scoreData, eventsSummary, onJump }) => {
 /* -------------------------------------------------------------------------- */
 /* Event Logs                                                                 */
 /* -------------------------------------------------------------------------- */
-const EventsView = ({ events, refresh, onDiagnose, diagnosing, provider, setProvider }) => {
+const EventsView = ({ events, refresh, onDiagnose, diagnosing, provider, setProvider, onInvestigate, investigating, agentConnected }) => {
   const [severity, setSeverity] = useState("all");
   const [logName, setLogName] = useState("all");
   const [search, setSearch] = useState("");
-  const [selected, setSelected] = useState(null);
+  const [selectedId, setSelectedId] = useState(null);
+
+  // Re-resolve the selected event from the latest events list so investigation
+  // progress / diagnosis updates show up live without a manual refresh.
+  const selected = useMemo(
+    () => events.find((e) => e.id === selectedId) || null,
+    [events, selectedId],
+  );
 
   const filtered = useMemo(() => {
     return events.filter((e) => {
@@ -378,7 +389,7 @@ const EventsView = ({ events, refresh, onDiagnose, diagnosing, provider, setProv
     });
   }, [events, severity, logName, search]);
 
-  const open = (ev) => setSelected(ev);
+  const open = (ev) => setSelectedId(ev.id);
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-5 gap-4 lg:gap-6">
@@ -470,11 +481,14 @@ const EventsView = ({ events, refresh, onDiagnose, diagnosing, provider, setProv
         {selected && (
           <EventDetail
             ev={selected}
-            close={() => setSelected(null)}
+            close={() => setSelectedId(null)}
             onDiagnose={(provider) => onDiagnose(selected.id, provider)}
             diagnosing={diagnosing === selected.id}
             provider={provider}
             setProvider={setProvider}
+            onInvestigate={(provider) => onInvestigate(selected.id, provider)}
+            investigating={investigating === selected.id}
+            agentConnected={agentConnected}
           />
         )}
       </div>
@@ -482,7 +496,7 @@ const EventsView = ({ events, refresh, onDiagnose, diagnosing, provider, setProv
   );
 };
 
-const EventDetail = ({ ev, close, onDiagnose, diagnosing, provider, setProvider }) => {
+const EventDetail = ({ ev, close, onDiagnose, diagnosing, provider, setProvider, onInvestigate, investigating, agentConnected }) => {
   return (
     <div>
       <div className="flex items-start justify-between gap-3">
@@ -513,7 +527,7 @@ const EventDetail = ({ ev, close, onDiagnose, diagnosing, provider, setProvider 
 
       <Overline icon={Brain}>AI Diagnosis</Overline>
 
-      <div className="flex items-center gap-2 mb-3">
+      <div className="flex flex-wrap items-center gap-2 mb-3">
         <select data-testid="diagnose-provider-select" className="select" value={provider} onChange={(e) => setProvider(e.target.value)}>
           <option value="openai">GPT-5.2 (OpenAI)</option>
           <option value="anthropic">Claude Sonnet 4.5</option>
@@ -525,6 +539,15 @@ const EventDetail = ({ ev, close, onDiagnose, diagnosing, provider, setProvider 
           onClick={() => onDiagnose(provider)}
         >
           {diagnosing ? <><Sparkle size={14} /> Diagnosing…</> : <><Sparkle size={14} /> Translate & Diagnose</>}
+        </button>
+        <button
+          className="btn secondary"
+          data-testid="investigate-btn"
+          disabled={investigating}
+          onClick={() => onInvestigate(provider)}
+          title={agentConnected ? "AI selects read-only checks; helper agent runs them; AI synthesizes root cause." : "Helper agent offline — only server-side checks will run."}
+        >
+          {investigating ? <><Detective size={14} /> Investigating…</> : <><Detective size={14} /> Investigate</>}
         </button>
       </div>
 
@@ -567,6 +590,164 @@ const EventDetail = ({ ev, close, onDiagnose, diagnosing, provider, setProvider 
         <div className="text-xs" style={{ color: "var(--text-2)" }}>
           No diagnosis yet. Click <span className="kbd">Translate & Diagnose</span> to ask the AI to explain this
           in plain English and recommend a fix.
+        </div>
+      )}
+
+      {ev.investigation && (
+        <>
+          <div className="divider-h my-5" />
+          <InvestigationSection inv={ev.investigation} />
+        </>
+      )}
+    </div>
+  );
+};
+
+
+const CHECK_STATUS_ICON = {
+  done: { Icon: CheckCircle, color: "var(--accent)" },
+  failed: { Icon: XCircle, color: "var(--crit)" },
+  running: { Icon: CircleNotch, color: "var(--warn)" },
+  pending: { Icon: CircleNotch, color: "var(--text-1)" },
+  skipped: { Icon: XCircle, color: "var(--text-2)" },
+};
+
+const CONFIDENCE_COLOR = {
+  high: "var(--accent)",
+  medium: "var(--warn)",
+  low: "var(--text-1)",
+};
+
+
+const InvestigationSection = ({ inv }) => {
+  const [openCheck, setOpenCheck] = useState(null);
+  const isDone = inv.status === "complete";
+  const isFailed = inv.status === "failed";
+
+  return (
+    <div data-testid="investigation-section">
+      <Overline icon={Detective}>Investigation</Overline>
+
+      <div className="flex items-center gap-2 mb-3">
+        <span className="overline" style={{ color: "var(--text-1)" }}>Status</span>
+        <span
+          className="font-display font-bold text-xs uppercase tracking-[0.18em]"
+          style={{
+            color: isDone ? "var(--accent)" : isFailed ? "var(--crit)" : "var(--warn)",
+          }}
+          data-testid="investigation-status"
+        >
+          {inv.status}
+        </span>
+        {inv.model_used && (
+          <span className="text-[10px] font-mono ml-auto" style={{ color: "var(--text-2)" }}>
+            {inv.model_used}
+          </span>
+        )}
+      </div>
+
+      {inv.plan_summary && (
+        <div className="text-sm mb-3" style={{ color: "var(--text-1)" }}>
+          <span className="overline mr-2">Plan</span>{inv.plan_summary}
+        </div>
+      )}
+
+      {/* Checks ran */}
+      <div className="space-y-2 mb-4" data-testid="investigation-checks">
+        {(inv.checks || []).map((c) => {
+          const stat = CHECK_STATUS_ICON[c.status] || CHECK_STATUS_ICON.pending;
+          const open = openCheck === c.id;
+          return (
+            <div
+              key={c.id}
+              className="p-2"
+              style={{ background: "var(--bg-2)", border: "1px solid var(--border)", borderRadius: 2 }}
+              data-testid={`check-row-${c.check_id}`}
+            >
+              <button
+                className="w-full flex items-center gap-3 text-left"
+                onClick={() => setOpenCheck(open ? null : c.id)}
+              >
+                <stat.Icon size={14} weight="bold" color={stat.color} />
+                <span className="font-mono text-xs">{c.check_id}</span>
+                <span className="kbd">{c.runs_on}</span>
+                <span className="text-xs flex-1 truncate" style={{ color: "var(--text-1)" }}>
+                  {c.reason}
+                </span>
+                <CaretRight size={12} color="var(--text-2)" style={{ transform: open ? "rotate(90deg)" : "none", transition: "transform 200ms" }} />
+              </button>
+              {open && (
+                <pre className="mt-2 p-2 font-mono text-[10px] scroll overflow-auto" style={{
+                  background: "var(--bg-1)", border: "1px solid var(--border)", borderRadius: 2,
+                  maxHeight: 220, whiteSpace: "pre-wrap",
+                }}>
+                  {c.error
+                    ? `ERROR: ${c.error}`
+                    : JSON.stringify(c.result, null, 2) || "(no output yet)"}
+                </pre>
+              )}
+            </div>
+          );
+        })}
+      </div>
+
+      {isFailed && inv.error && (
+        <div className="text-xs sev-error mb-3">{inv.error}</div>
+      )}
+
+      {isDone && (
+        <div className="space-y-4">
+          <div>
+            <div className="overline mb-1 flex items-center gap-2">
+              Root Cause
+              <span
+                className="font-display font-bold uppercase tracking-[0.18em]"
+                style={{ color: CONFIDENCE_COLOR[inv.confidence] || "var(--text-1)", fontSize: 10 }}
+                data-testid="investigation-confidence"
+              >
+                {inv.confidence} confidence
+              </span>
+            </div>
+            <div className="text-sm" data-testid="investigation-root-cause">{inv.root_cause}</div>
+          </div>
+
+          {inv.affected_component && (
+            <div>
+              <div className="overline mb-1">Affected Component</div>
+              <div className="text-sm font-mono">{inv.affected_component}</div>
+            </div>
+          )}
+
+          {(inv.evidence || []).length > 0 && (
+            <div>
+              <div className="overline mb-1">Evidence</div>
+              <ul className="space-y-1.5">
+                {inv.evidence.map((e, i) => (
+                  <li key={i} className="text-xs">
+                    <span className="font-mono sev-success">{e.check}</span>
+                    <span style={{ color: "var(--text-1)" }}> · {e.finding}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+
+          {(inv.recommended_actions || []).length > 0 && (
+            <div>
+              <div className="overline mb-1">Recommended Manual Steps</div>
+              <p className="text-[10px] mb-1" style={{ color: "var(--text-2)" }}>
+                The investigation agent is read-only. You perform these steps.
+              </p>
+              <ol className="space-y-2 mt-1">
+                {inv.recommended_actions.map((a, i) => (
+                  <li key={i} className="flex gap-3 text-sm">
+                    <span className="font-mono sev-success">{String(i + 1).padStart(2, "0")}</span>
+                    <span>{a}</span>
+                  </li>
+                ))}
+              </ol>
+            </div>
+          )}
         </div>
       )}
     </div>
@@ -956,6 +1137,7 @@ function App() {
   const [score, setScore] = useState(null);
   const [events, setEvents] = useState([]);
   const [diagnosing, setDiagnosing] = useState(null);
+  const [investigating, setInvestigating] = useState(null);
   const [provider, setProvider] = useState("openai");
 
   const fetchAll = useCallback(async () => {
@@ -1030,6 +1212,37 @@ function App() {
     }
   };
 
+  const handleInvestigate = async (eventId, prov) => {
+    setInvestigating(eventId);
+    try {
+      // 1. Kick off the investigation (server-side checks run inline).
+      const r = await api.post(`/events/${eventId}/investigate`, { provider: prov });
+      let inv = r.data;
+      // Attach to the event immediately so the UI shows progress.
+      setEvents((prev) =>
+        prev.map((e) => (e.id === eventId ? { ...e, investigation: inv } : e))
+      );
+      // 2. Poll until complete (cap at ~2 min).
+      const deadline = Date.now() + 120000;
+      while (inv && inv.status !== "complete" && inv.status !== "failed" && Date.now() < deadline) {
+        await new Promise((res) => setTimeout(res, 2500));
+        const pr = await api.get(`/events/${eventId}/investigation`);
+        inv = pr.data;
+        if (inv) {
+          setEvents((prev) =>
+            prev.map((e) => (e.id === eventId ? { ...e, investigation: inv } : e))
+          );
+        }
+      }
+    } catch (e) {
+      console.error(e);
+      alert(`Investigation failed: ${e?.response?.data?.detail || e.message}`);
+    } finally {
+      setInvestigating(null);
+      fetchAll();
+    }
+  };
+
   return (
     <div className="min-h-screen flex flex-col">
       <Header
@@ -1057,6 +1270,9 @@ function App() {
               diagnosing={diagnosing}
               provider={provider}
               setProvider={setProvider}
+              onInvestigate={handleInvestigate}
+              investigating={investigating}
+              agentConnected={!!agent?.connected}
             />
           )}
           {active === "optimize" && (

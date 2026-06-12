@@ -27,7 +27,7 @@ import re
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 from dotenv import load_dotenv
 from fastapi import APIRouter, FastAPI, HTTPException, Query
@@ -208,6 +208,7 @@ class EventOut(BaseModel):
     record_id: Optional[int] = None
     ingested_at: str
     diagnosis: Optional[Diagnosis] = None
+    investigation: Optional[dict] = None
 
 
 class DiagnoseRequest(BaseModel):
@@ -227,6 +228,61 @@ class SpecAdvisorRequest(BaseModel):
     program_name: str
     program_type: str = "game"  # game|app
     notes: Optional[str] = None
+
+
+# ---------------------------------------------------------------------------
+# Investigation (Tier 1) — read-only root-cause investigation models
+# ---------------------------------------------------------------------------
+class InvestigateRequest(BaseModel):
+    provider: str = "anthropic"  # local default per build brief
+    model: Optional[str] = None
+
+
+class CheckExecution(BaseModel):
+    """One check the agent (or server) will run for an investigation."""
+    id: str                              # unique uuid per execution
+    check_id: str                        # catalog id (e.g. "resolve_clsid")
+    params: dict = Field(default_factory=dict)
+    reason: Optional[str] = None         # AI's rationale for choosing this check
+    runs_on: str = "agent"               # "agent" or "server"
+    status: str = "pending"              # pending|running|done|failed|skipped
+    result: Optional[dict] = None        # whatever the check returned
+    error: Optional[str] = None
+    queued_at: Optional[str] = None
+    started_at: Optional[str] = None
+    completed_at: Optional[str] = None
+
+
+class InvestigationEvidence(BaseModel):
+    check: str
+    finding: str
+
+
+class Investigation(BaseModel):
+    job_id: str
+    event_id: str
+    hostname: Optional[str] = None
+    status: str = "planning"             # planning|running|synthesizing|complete|failed
+    plan_summary: Optional[str] = None
+    checks: List[CheckExecution] = Field(default_factory=list)
+    # AI synthesis (populated when all checks are done)
+    root_cause: Optional[str] = None
+    evidence: List[InvestigationEvidence] = Field(default_factory=list)
+    confidence: Optional[str] = None     # high|medium|low
+    affected_component: Optional[str] = None
+    recommended_actions: List[str] = Field(default_factory=list)
+    references: List[str] = Field(default_factory=list)
+    model_used: Optional[str] = None
+    created_at: str
+    completed_at: Optional[str] = None
+    error: Optional[str] = None
+
+
+class AgentCheckResultIn(BaseModel):
+    """Posted by the helper agent when a single check completes."""
+    success: bool
+    result: Optional[dict] = None
+    error: Optional[str] = None
 
 
 # ---------------------------------------------------------------------------
@@ -937,6 +993,580 @@ async def llm_status():
 
 
 # ---------------------------------------------------------------------------
+# Investigation (Tier 1) — read-only root-cause investigation agent
+#
+# Safety design (from the SysSentry build brief, Part 2):
+#   * The AI never emits free-form shell commands. It selects checks by ID from
+#     a FIXED catalog and supplies constrained parameters.
+#   * The server validates every parameter against a regex before queueing the
+#     check, and the helper agent ALSO validates again before executing — defence
+#     in depth.
+#   * Every check is strictly READ-ONLY. No writes, no repairs, no config changes.
+#   * Every check result is time-stamped and stored in `db.check_results` so that
+#     Tier 3 (trend warnings) can mine history without any schema changes.
+# ---------------------------------------------------------------------------
+GUID_RE = re.compile(r"^\{?[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\}?$")
+SERVICE_NAME_RE = re.compile(r"^[A-Za-z0-9_\.\-]{1,64}$")
+MODULE_NAME_RE = re.compile(r"^[A-Za-z0-9_\.\- ]{1,128}$")
+EVENT_ID_RE = re.compile(r"^[0-9]{1,7}$")
+
+
+def _v_guid(v: str) -> str:
+    if not isinstance(v, str) or not GUID_RE.match(v):
+        raise HTTPException(status_code=400, detail=f"Invalid GUID/CLSID/AppID: {v!r}")
+    return v.strip("{}").upper()
+
+
+def _v_service(v: str) -> str:
+    if not isinstance(v, str) or not SERVICE_NAME_RE.match(v):
+        raise HTTPException(status_code=400, detail=f"Invalid service name: {v!r}")
+    return v
+
+
+def _v_module(v: str) -> str:
+    if not isinstance(v, str) or not MODULE_NAME_RE.match(v):
+        raise HTTPException(status_code=400, detail=f"Invalid module/file name: {v!r}")
+    return v
+
+
+def _v_int(v, lo: int, hi: int) -> int:
+    try:
+        n = int(v)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Expected integer, got {v!r}") from e
+    if n < lo or n > hi:
+        raise HTTPException(status_code=400, detail=f"Out of range [{lo},{hi}]: {n}")
+    return n
+
+
+# Catalog: id -> definition. `runs_on="server"` checks execute in-process here
+# (purely DB reads); `runs_on="agent"` checks are dispatched to the local Windows
+# helper agent which has its OWN matching allowlist of safe commands.
+CHECK_CATALOG: Dict[str, dict] = {
+    "resolve_clsid": {
+        "label": "Resolve CLSID",
+        "description": "Translate a COM/DCOM CLSID into its component or owning binary.",
+        "runs_on": "agent",
+        "params": {
+            "guid": {"required": True, "validator": _v_guid, "description": "CLSID (with or without braces)."},
+        },
+    },
+    "resolve_appid": {
+        "label": "Resolve AppID",
+        "description": "Resolve a DCOM AppID to the owning Windows service or app.",
+        "runs_on": "agent",
+        "params": {
+            "guid": {"required": True, "validator": _v_guid, "description": "AppID (with or without braces)."},
+        },
+    },
+    "service_status": {
+        "label": "Service status",
+        "description": "Read-only status + config of a named Windows service (sc query / sc qc).",
+        "runs_on": "agent",
+        "params": {
+            "service_name": {"required": True, "validator": _v_service, "description": "Short service name."},
+        },
+    },
+    "related_events": {
+        "label": "Nearby events",
+        "description": "Events from this machine that occurred close to the target event's timestamp.",
+        "runs_on": "server",
+        "params": {
+            "minutes_window": {"required": False, "validator": lambda v: _v_int(v, 1, 1440), "default": 10},
+        },
+    },
+    "process_owner": {
+        "label": "Process / module owner",
+        "description": "Find which running process(es) loaded a given module (tasklist /m).",
+        "runs_on": "agent",
+        "params": {
+            "module_name": {"required": True, "validator": _v_module, "description": "Module filename, e.g. KERNELBASE.dll"},
+        },
+    },
+    "driver_info": {
+        "label": "Driver enumeration",
+        "description": "Enumerate installed drivers (pnputil /enum-devices, read-only).",
+        "runs_on": "agent",
+        "params": {
+            "device_class": {"required": False, "validator": _v_module, "description": "Optional device class filter."},
+        },
+    },
+    "event_frequency": {
+        "label": "Event frequency",
+        "description": "How often this same (source, event_id) has been seen recently — pure DB read.",
+        "runs_on": "server",
+        "params": {
+            "days_window": {"required": False, "validator": lambda v: _v_int(v, 1, 90), "default": 30},
+        },
+    },
+}
+
+
+def _public_catalog() -> List[dict]:
+    out = []
+    for cid, defn in CHECK_CATALOG.items():
+        out.append({
+            "id": cid,
+            "label": defn["label"],
+            "description": defn["description"],
+            "runs_on": defn["runs_on"],
+            "params": {
+                k: {
+                    "required": p.get("required", False),
+                    "description": p.get("description", ""),
+                    "default": p.get("default"),
+                }
+                for k, p in defn["params"].items()
+            },
+        })
+    return out
+
+
+def _validate_check_request(check_id: str, raw_params: dict) -> dict:
+    """Reject anything not in the catalog; coerce/validate each parameter."""
+    if check_id not in CHECK_CATALOG:
+        raise HTTPException(status_code=400, detail=f"Unknown check_id: {check_id!r}")
+    defn = CHECK_CATALOG[check_id]
+    raw_params = raw_params or {}
+    clean: dict = {}
+    for pname, pdef in defn["params"].items():
+        if pname in raw_params and raw_params[pname] not in (None, ""):
+            clean[pname] = pdef["validator"](raw_params[pname])
+        elif pdef.get("required"):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Check {check_id} requires parameter '{pname}'",
+            )
+        elif "default" in pdef:
+            clean[pname] = pdef["default"]
+    # Reject any unknown params (defence in depth)
+    extra = set(raw_params.keys()) - set(defn["params"].keys())
+    if extra:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Check {check_id} got unexpected parameters: {sorted(extra)}",
+        )
+    return clean
+
+
+# ---------------------------------------------------------------------------
+# Server-side check implementations (run inline, no agent needed)
+# ---------------------------------------------------------------------------
+async def _run_server_check(check_id: str, params: dict, event: dict) -> dict:
+    if check_id == "related_events":
+        minutes = params.get("minutes_window", 10)
+        try:
+            t0 = datetime.fromisoformat(event["time_created"])
+        except Exception:
+            t0 = _now()
+        lo = _iso(t0 - timedelta(minutes=minutes))
+        hi = _iso(t0 + timedelta(minutes=minutes))
+        cur = db.events.find(
+            {
+                "computer": event.get("computer"),
+                "time_created": {"$gte": lo, "$lte": hi},
+                "id": {"$ne": event["id"]},
+            },
+            {"_id": 0, "id": 1, "log_name": 1, "source": 1, "event_id": 1, "level": 1, "time_created": 1, "message": 1},
+        ).sort("time_created", 1).limit(30)
+        rows = await cur.to_list(length=30)
+        return {
+            "window_minutes": minutes,
+            "count": len(rows),
+            "events": [
+                {
+                    "log_name": r["log_name"],
+                    "source": r["source"],
+                    "event_id": r["event_id"],
+                    "level": r["level"],
+                    "time_created": r["time_created"],
+                    "message": (r.get("message") or "")[:240],
+                }
+                for r in rows
+            ],
+        }
+    if check_id == "event_frequency":
+        days = params.get("days_window", 30)
+        cutoff = _iso(_now() - timedelta(days=days))
+        count = await db.events.count_documents({
+            "computer": event.get("computer"),
+            "source": event["source"],
+            "event_id": event["event_id"],
+            "time_created": {"$gte": cutoff},
+        })
+        return {
+            "days_window": days,
+            "matches": count,
+            "source": event["source"],
+            "event_id": event["event_id"],
+        }
+    raise HTTPException(status_code=500, detail=f"No server impl for check {check_id}")
+
+
+async def _record_check_result(*, hostname: str, check_id: str, params: dict, result: dict, success: bool, error: Optional[str]):
+    """Append every check execution to a time-stamped history (Tier 3 substrate)."""
+    await db.check_results.insert_one({
+        "id": str(uuid.uuid4()),
+        "hostname": hostname,
+        "check_id": check_id,
+        "params": params,
+        "success": success,
+        "result": result,
+        "error": error,
+        "captured_at": _iso(_now()),
+    })
+
+
+# ---------------------------------------------------------------------------
+# Investigation orchestration
+# ---------------------------------------------------------------------------
+INVEST_PLAN_SYSTEM_PROMPT = (
+    "You are SysSentry AI's investigation planner. Given one Windows Event Log entry, "
+    "you must decide which read-only diagnostic checks to run from a FIXED catalog. "
+    "You MUST NOT invent checks. You MUST NOT produce shell commands. You MUST "
+    "respond with STRICT JSON only — no prose, no markdown. "
+    "Schema: { "
+    '"plan_summary": string (1-2 sentences explaining your strategy), '
+    '"checks": [ { "check_id": one_of_catalog_ids, "params": object, "reason": string } ] '
+    "}. "
+    "Pick 1-5 highly relevant checks. Skip checks whose required parameters cannot be "
+    "extracted from the event."
+)
+
+INVEST_SYNTH_SYSTEM_PROMPT = (
+    "You are SysSentry AI. You translated a Windows event AND directed read-only "
+    "diagnostic checks on the affected machine. Synthesize a root-cause analysis "
+    "from the actual findings (do not invent facts not present in the findings). "
+    "If the evidence is inconclusive, set confidence to 'low' and say so plainly. "
+    "STRICT JSON ONLY. Schema: { "
+    '"root_cause": string (1-2 sentences, plain English), '
+    '"evidence": [ {"check": string, "finding": string} ], '
+    '"confidence": "high"|"medium"|"low", '
+    '"affected_component": string, '
+    '"recommended_actions": [string, ...]   (manual steps for the user; the agent does NOT execute), '
+    '"references": [string, ...]'
+    "}"
+)
+
+
+def _catalog_for_prompt() -> str:
+    """Render a compact, deterministic catalog the AI can pick from."""
+    lines = ["Available read-only checks (use these IDs exactly):"]
+    for cid, defn in CHECK_CATALOG.items():
+        params_doc = ", ".join(
+            f"{pn}{'?' if not p.get('required') else ''}={p.get('description','')}"
+            for pn, p in defn["params"].items()
+        ) or "(no params)"
+        lines.append(f"- {cid} :: {defn['label']} :: params: {params_doc}")
+    return "\n".join(lines)
+
+
+async def _ai_plan_investigation(event: dict, provider: str, model: str) -> dict:
+    user_msg = (
+        "Plan a read-only investigation for this Windows event.\n\n"
+        f"{_catalog_for_prompt()}\n\n"
+        "EVENT:\n"
+        f"  log_name: {event['log_name']}\n"
+        f"  source:   {event['source']}\n"
+        f"  event_id: {event['event_id']}\n"
+        f"  level:    {event['level']}\n"
+        f"  time:     {event['time_created']}\n"
+        f"  computer: {event.get('computer')}\n"
+        f"  message:\n{event['message']}\n\n"
+        "Return JSON ONLY."
+    )
+    return await _llm_json(
+        provider=provider,
+        model=model,
+        system_message=INVEST_PLAN_SYSTEM_PROMPT,
+        user_message=user_msg,
+        session_id=f"invest-plan-{event['id']}",
+    )
+
+
+async def _ai_synthesize_investigation(event: dict, checks: List[dict], provider: str, model: str) -> dict:
+    findings_block = []
+    for c in checks:
+        findings_block.append({
+            "check_id": c["check_id"],
+            "params": c.get("params") or {},
+            "status": c.get("status"),
+            "result": c.get("result"),
+            "error": c.get("error"),
+        })
+    user_msg = (
+        "Synthesize a root-cause analysis from these read-only check results.\n\n"
+        "ORIGINAL EVENT:\n"
+        f"  source: {event['source']}\n  event_id: {event['event_id']}\n  level: {event['level']}\n"
+        f"  message: {event['message']}\n\n"
+        "CHECK FINDINGS (JSON):\n"
+        f"{json.dumps(findings_block, default=str)}\n\n"
+        "Return JSON ONLY."
+    )
+    return await _llm_json(
+        provider=provider,
+        model=model,
+        system_message=INVEST_SYNTH_SYSTEM_PROMPT,
+        user_message=user_msg,
+        session_id=f"invest-synth-{event['id']}",
+    )
+
+
+async def _maybe_complete_investigation(job_id: str):
+    """If all agent checks are settled, run server checks (already done) + AI synthesis."""
+    job = await db.investigations.find_one({"job_id": job_id}, {"_id": 0})
+    if not job:
+        return
+    if job.get("status") in ("complete", "failed"):
+        return
+    unfinished = [c for c in job["checks"] if c["status"] in ("pending", "running")]
+    if unfinished:
+        # still waiting on the agent
+        await db.investigations.update_one(
+            {"job_id": job_id},
+            {"$set": {"status": "running"}},
+        )
+        return
+    # All checks settled — run AI synthesis
+    await db.investigations.update_one({"job_id": job_id}, {"$set": {"status": "synthesizing"}})
+    event = await db.events.find_one({"id": job["event_id"]}, {"_id": 0})
+    if not event:
+        await db.investigations.update_one(
+            {"job_id": job_id},
+            {"$set": {"status": "failed", "error": "Event not found", "completed_at": _iso(_now())}},
+        )
+        return
+    provider = job.get("provider", "anthropic")
+    model = job.get("model") or _default_model(provider)
+    try:
+        synth = await _ai_synthesize_investigation(event, job["checks"], provider, model)
+    except HTTPException as e:
+        await db.investigations.update_one(
+            {"job_id": job_id},
+            {"$set": {
+                "status": "failed",
+                "error": e.detail if isinstance(e.detail, str) else str(e.detail),
+                "completed_at": _iso(_now()),
+            }},
+        )
+        return
+    except Exception as e:
+        await db.investigations.update_one(
+            {"job_id": job_id},
+            {"$set": {"status": "failed", "error": str(e)[:300], "completed_at": _iso(_now())}},
+        )
+        return
+
+    update = {
+        "status": "complete",
+        "completed_at": _iso(_now()),
+        "root_cause": synth.get("root_cause", ""),
+        "evidence": synth.get("evidence", []) or [],
+        "confidence": synth.get("confidence", "low"),
+        "affected_component": synth.get("affected_component", ""),
+        "recommended_actions": synth.get("recommended_actions", []) or [],
+        "references": synth.get("references", []) or [],
+        "model_used": f"{provider}:{model}",
+    }
+    await db.investigations.update_one({"job_id": job_id}, {"$set": update})
+    # Mirror onto the event so the dashboard can show the latest investigation at a glance.
+    await db.events.update_one(
+        {"id": job["event_id"]},
+        {"$set": {"investigation": {**update, "job_id": job_id, "checks": job["checks"]}}},
+    )
+
+
+# ---------------------------------------------------------------------------
+# Investigation routes
+# ---------------------------------------------------------------------------
+@api_router.get("/investigation/catalog")
+async def investigation_catalog():
+    """Public catalog of available read-only checks the AI can pick from."""
+    return {"checks": _public_catalog()}
+
+
+@api_router.post("/events/{event_id}/investigate")
+async def investigate_event(event_id: str, req: InvestigateRequest):
+    event = await db.events.find_one({"id": event_id}, {"_id": 0})
+    if not event:
+        raise HTTPException(status_code=404, detail="Event not found")
+
+    provider = req.provider.lower()
+    if provider not in ("openai", "anthropic"):
+        raise HTTPException(status_code=400, detail="provider must be openai or anthropic")
+    model = req.model or _default_model(provider)
+
+    # 1. Ask AI to plan
+    plan = await _ai_plan_investigation(event, provider, model)
+    raw_checks = plan.get("checks") or []
+    if not isinstance(raw_checks, list):
+        raise HTTPException(status_code=502, detail="AI plan was malformed (checks must be a list)")
+
+    # 2. Validate against the catalog & instantiate executions
+    now_iso = _iso(_now())
+    executions: List[dict] = []
+    for c in raw_checks[:8]:  # hard cap
+        cid = c.get("check_id")
+        if cid not in CHECK_CATALOG:
+            continue
+        try:
+            clean_params = _validate_check_request(cid, c.get("params") or {})
+        except HTTPException:
+            # Skip checks whose params don't validate rather than aborting the whole job
+            continue
+        executions.append({
+            "id": str(uuid.uuid4()),
+            "check_id": cid,
+            "params": clean_params,
+            "reason": (c.get("reason") or "")[:280],
+            "runs_on": CHECK_CATALOG[cid]["runs_on"],
+            "status": "pending",
+            "result": None,
+            "error": None,
+            "queued_at": now_iso,
+            "started_at": None,
+            "completed_at": None,
+        })
+    if not executions:
+        raise HTTPException(
+            status_code=422,
+            detail="AI did not pick any valid catalog checks for this event.",
+        )
+
+    job_id = str(uuid.uuid4())
+    job = {
+        "job_id": job_id,
+        "event_id": event_id,
+        "hostname": event.get("computer"),
+        "status": "running",
+        "plan_summary": (plan.get("plan_summary") or "")[:500],
+        "checks": executions,
+        "provider": provider,
+        "model": model,
+        "created_at": now_iso,
+        "completed_at": None,
+        "root_cause": None,
+        "evidence": [],
+        "confidence": None,
+        "affected_component": None,
+        "recommended_actions": [],
+        "references": [],
+        "model_used": None,
+        "error": None,
+    }
+    await db.investigations.insert_one({**job})
+
+    # 3. Run server-side checks inline
+    for exe in executions:
+        if exe["runs_on"] != "server":
+            continue
+        exe["status"] = "running"
+        exe["started_at"] = _iso(_now())
+        try:
+            res = await _run_server_check(exe["check_id"], exe["params"], event)
+            exe["result"] = res
+            exe["status"] = "done"
+            await _record_check_result(
+                hostname=job["hostname"] or "unknown",
+                check_id=exe["check_id"],
+                params=exe["params"],
+                result=res,
+                success=True,
+                error=None,
+            )
+        except HTTPException as he:
+            exe["status"] = "failed"
+            exe["error"] = str(he.detail)
+        except Exception as e:
+            exe["status"] = "failed"
+            exe["error"] = str(e)[:300]
+        exe["completed_at"] = _iso(_now())
+
+    await db.investigations.update_one({"job_id": job_id}, {"$set": {"checks": executions}})
+
+    # 4. If the only checks were server-side, we can finish right now
+    await _maybe_complete_investigation(job_id)
+
+    final = await db.investigations.find_one({"job_id": job_id}, {"_id": 0})
+    return final
+
+
+@api_router.get("/events/{event_id}/investigation")
+async def get_event_investigation(event_id: str):
+    """Return the latest investigation for this event (poll target for the UI)."""
+    doc = await db.investigations.find_one(
+        {"event_id": event_id},
+        {"_id": 0},
+        sort=[("created_at", -1)],
+    )
+    if not doc:
+        return None
+    return doc
+
+
+# ---------------------------------------------------------------------------
+# Agent ↔ backend job plumbing (Tier 1)
+# ---------------------------------------------------------------------------
+@api_router.get("/agent/jobs")
+async def agent_jobs(hostname: str = Query(...), limit: int = Query(20, le=50)):
+    """Return pending agent-side checks for this host. Agent polls this endpoint."""
+    cur = db.investigations.find(
+        {"hostname": hostname, "status": {"$in": ["running", "planning"]}, "checks.status": "pending"},
+        {"_id": 0, "job_id": 1, "event_id": 1, "checks": 1},
+    )
+    pending: List[dict] = []
+    async for inv in cur:
+        for c in inv.get("checks", []):
+            if c["status"] == "pending" and c["runs_on"] == "agent":
+                pending.append({
+                    "job_id": inv["job_id"],
+                    "event_id": inv["event_id"],
+                    "exec_id": c["id"],
+                    "check_id": c["check_id"],
+                    "params": c.get("params") or {},
+                })
+                if len(pending) >= limit:
+                    return {"jobs": pending}
+    return {"jobs": pending}
+
+
+@api_router.post("/agent/jobs/{exec_id}/result")
+async def agent_job_result(exec_id: str, payload: AgentCheckResultIn):
+    """Helper agent posts the result of a single check execution."""
+    inv = await db.investigations.find_one({"checks.id": exec_id}, {"_id": 0})
+    if not inv:
+        raise HTTPException(status_code=404, detail="No investigation found for this exec_id")
+    # Update the specific execution
+    new_checks = []
+    target = None
+    for c in inv["checks"]:
+        if c["id"] == exec_id:
+            c["status"] = "done" if payload.success else "failed"
+            c["result"] = payload.result
+            c["error"] = payload.error
+            c["completed_at"] = _iso(_now())
+            target = c
+        new_checks.append(c)
+    if target is None:
+        raise HTTPException(status_code=404, detail="exec_id not found in investigation")
+    await db.investigations.update_one(
+        {"job_id": inv["job_id"]},
+        {"$set": {"checks": new_checks}},
+    )
+    await _record_check_result(
+        hostname=inv.get("hostname") or "unknown",
+        check_id=target["check_id"],
+        params=target.get("params") or {},
+        result=payload.result or {},
+        success=payload.success,
+        error=payload.error,
+    )
+    # Try to complete the investigation if everything is in
+    await _maybe_complete_investigation(inv["job_id"])
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------------------
 # Helper agent download
 # ---------------------------------------------------------------------------
 HELPER_AGENT_PATH = (ROOT_DIR.parent / "helper_agent" / "syssentry_agent.py").resolve()
@@ -1028,7 +1658,11 @@ app.include_router(api_router)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_credentials=True,
+    # NOTE: allow_credentials must be False when CORS_ORIGINS is "*" — browsers reject
+    # the combination of credentials + wildcard origin, which silently breaks every
+    # dashboard request while curl works fine. We don't use cookie auth anywhere, so
+    # turning credentials off is safe. (See SysSentry build brief, Part 1, change #3.)
+    allow_credentials=False,
     allow_origins=os.environ.get("CORS_ORIGINS", "*").split(","),
     allow_methods=["*"],
     allow_headers=["*"],

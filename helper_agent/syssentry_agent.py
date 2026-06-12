@@ -31,12 +31,14 @@ from __future__ import annotations
 
 import os
 import platform
+import re
 import socket
+import subprocess
 import sys
 import time
 import traceback
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 import requests
 
@@ -70,6 +72,7 @@ API = f"{BACKEND_URL}/api"
 HEARTBEAT_INTERVAL = int(os.environ.get("SYSSENTRY_HEARTBEAT_SEC", "30"))
 EVENT_POLL_INTERVAL = int(os.environ.get("SYSSENTRY_POLL_SEC", "30"))
 METRICS_INTERVAL = int(os.environ.get("SYSSENTRY_METRICS_SEC", "120"))
+JOB_POLL_INTERVAL = int(os.environ.get("SYSSENTRY_JOB_POLL_SEC", "10"))
 LOG_NAMES = os.environ.get("SYSSENTRY_LOGS", "System,Application").split(",")
 MAX_EVENTS_PER_POLL = int(os.environ.get("SYSSENTRY_MAX_EVENTS", "50"))
 # Severity filter: 1=Critical, 2=Error, 3=Warning, 4=Information, 5=Verbose
@@ -307,6 +310,148 @@ def read_new_events(log_name: str, max_events: int = 50) -> List[Dict[str, Any]]
 
 
 # ---------------------------------------------------------------------------
+# Investigation executor — READ-ONLY check allowlist
+# ---------------------------------------------------------------------------
+# Safety mirror of the backend catalog. The agent enforces its OWN allowlist on
+# top of what the server validates — defence in depth. Every check here:
+#   1) Validates each parameter locally.
+#   2) Calls subprocess with shell=False and a fixed argv list — no string
+#      interpolation into a shell.
+#   3) Reads but NEVER modifies system state.
+GUID_RE = re.compile(r"^\{?[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\}?$")
+SERVICE_NAME_RE = re.compile(r"^[A-Za-z0-9_\.\-]{1,64}$")
+MODULE_NAME_RE = re.compile(r"^[A-Za-z0-9_\.\- ]{1,128}$")
+
+
+def _check_guid(v: Any) -> str:
+    if not isinstance(v, str) or not GUID_RE.match(v):
+        raise ValueError(f"bad guid: {v!r}")
+    g = v.strip("{}").upper()
+    return "{" + g + "}"
+
+
+def _check_service(v: Any) -> str:
+    if not isinstance(v, str) or not SERVICE_NAME_RE.match(v):
+        raise ValueError(f"bad service name: {v!r}")
+    return v
+
+
+def _check_module(v: Any) -> str:
+    if not isinstance(v, str) or not MODULE_NAME_RE.match(v):
+        raise ValueError(f"bad module name: {v!r}")
+    return v
+
+
+def _run(argv: List[str], timeout: int = 25) -> Dict[str, Any]:
+    """Run a read-only command with no shell. Returns structured output."""
+    try:
+        proc = subprocess.run(
+            argv,
+            capture_output=True,
+            text=True,
+            shell=False,
+            timeout=timeout,
+        )
+        return {
+            "argv": argv,
+            "exit_code": proc.returncode,
+            "stdout": (proc.stdout or "")[:8000],
+            "stderr": (proc.stderr or "")[:2000],
+        }
+    except FileNotFoundError as e:
+        return {"argv": argv, "exit_code": -1, "stdout": "", "stderr": f"executable not found: {e}"}
+    except subprocess.TimeoutExpired:
+        return {"argv": argv, "exit_code": -2, "stdout": "", "stderr": f"timeout after {timeout}s"}
+
+
+def _check_resolve_clsid(params: Dict[str, Any]) -> Dict[str, Any]:
+    guid = _check_guid(params["guid"])
+    base = _run(["reg", "query", rf"HKCR\CLSID\{guid}"])
+    local_srv = _run(["reg", "query", rf"HKCR\CLSID\{guid}\LocalServer32"])
+    inproc = _run(["reg", "query", rf"HKCR\CLSID\{guid}\InprocServer32"])
+    return {
+        "guid": guid,
+        "base": base,
+        "local_server_32": local_srv,
+        "inproc_server_32": inproc,
+    }
+
+
+def _check_resolve_appid(params: Dict[str, Any]) -> Dict[str, Any]:
+    guid = _check_guid(params["guid"])
+    base = _run(["reg", "query", rf"HKCR\AppID\{guid}"])
+    return {"guid": guid, "base": base}
+
+
+def _check_service_status(params: Dict[str, Any]) -> Dict[str, Any]:
+    name = _check_service(params["service_name"])
+    state = _run(["sc", "query", name])
+    config = _run(["sc", "qc", name])
+    return {"service_name": name, "state": state, "config": config}
+
+
+def _check_process_owner(params: Dict[str, Any]) -> Dict[str, Any]:
+    mod = _check_module(params["module_name"])
+    out = _run(["tasklist", "/m", mod, "/fo", "csv"])
+    return {"module_name": mod, "tasklist": out}
+
+
+def _check_driver_info(params: Dict[str, Any]) -> Dict[str, Any]:
+    # pnputil enumerates devices; pure read.
+    out = _run(["pnputil", "/enum-devices", "/connected"])
+    return {"pnputil_enum_devices": out}
+
+
+# Strict dispatch table — anything not in this dict is refused.
+CHECK_DISPATCH: Dict[str, Callable[[Dict[str, Any]], Dict[str, Any]]] = {
+    "resolve_clsid": _check_resolve_clsid,
+    "resolve_appid": _check_resolve_appid,
+    "service_status": _check_service_status,
+    "process_owner": _check_process_owner,
+    "driver_info": _check_driver_info,
+    # NOTE: related_events and event_frequency are server-side (Mongo reads),
+    # so they will never appear in the agent's job queue.
+}
+
+
+def poll_and_run_jobs() -> None:
+    """Pull pending agent-side checks and execute them under the allowlist."""
+    try:
+        r = requests.get(
+            f"{API}/agent/jobs",
+            params={"hostname": HOSTNAME, "limit": 10},
+            timeout=10,
+        )
+        r.raise_for_status()
+        jobs = (r.json() or {}).get("jobs", [])
+    except Exception as e:
+        print(f"[syssentry] job poll failed: {e}", file=sys.stderr)
+        return
+
+    for job in jobs:
+        cid = job.get("check_id")
+        exec_id = job.get("exec_id")
+        fn = CHECK_DISPATCH.get(cid)
+        if not fn or not exec_id:
+            # Refuse anything not in the allowlist.
+            post(
+                f"/agent/jobs/{exec_id}/result",
+                {"success": False, "error": f"check_id not in agent allowlist: {cid!r}"},
+            )
+            continue
+        try:
+            result = fn(job.get("params") or {})
+            post(f"/agent/jobs/{exec_id}/result", {"success": True, "result": result})
+            print(f"[syssentry] ran check {cid} (exec {exec_id[:8]}…) OK")
+        except ValueError as ve:
+            post(f"/agent/jobs/{exec_id}/result", {"success": False, "error": f"parameter validation: {ve}"})
+            print(f"[syssentry] check {cid} rejected: {ve}", file=sys.stderr)
+        except Exception as e:
+            post(f"/agent/jobs/{exec_id}/result", {"success": False, "error": str(e)[:300]})
+            print(f"[syssentry] check {cid} failed: {e}", file=sys.stderr)
+
+
+# ---------------------------------------------------------------------------
 # Main loop
 # ---------------------------------------------------------------------------
 def heartbeat():
@@ -344,6 +489,7 @@ def main():
     last_metrics = 0.0
     last_events = 0.0
     last_hb = 0.0
+    last_jobs = 0.0
     while True:
         now = time.time()
         try:
@@ -356,6 +502,9 @@ def main():
             if now - last_metrics >= METRICS_INTERVAL:
                 send_metrics()
                 last_metrics = now
+            if now - last_jobs >= JOB_POLL_INTERVAL:
+                poll_and_run_jobs()
+                last_jobs = now
         except KeyboardInterrupt:
             print("\n[syssentry] Stopping.")
             return

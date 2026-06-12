@@ -1,0 +1,44 @@
+{
+  "summary": "Tier 1 read-only Investigation Agent backend testing complete. 29 passed, 1 skipped (anthropic — key rotated/empty per build brief). All 10 new Tier-1 tests pass: catalog shape (7 ids), invalid-provider 400, unknown-event 404, end-to-end investigate on Kernel-Power 41 (status=complete inline, model_used=openai:gpt-5.2-…), latest-wins GET semantics (two investigate calls → two job_ids in DB, GET returns most recent), event.investigation mirror populated after completion, /agent/jobs shape & empty-host case, agent result 404 on bogus exec_id, and FULL agent simulation against DCOM 10016 (poll /agent/jobs?hostname=DEMO-PC → POST fake result → poll /events/{id}/investigation until status=complete, then verify root_cause/confidence/model_used). All existing endpoints (seed, agent heartbeat/status/metrics, events ingest+filters, diagnose openai, optimize, specs advisor, system score) still return 200 with expected schemas. CORS fix verified: OPTIONS returns 204 with ACAO=* and NO Access-Control-Allow-Credentials header.",
+  "backend_issues": {
+    "critical": [],
+    "minor": [
+      {"endpoint": "POST /api/agent/jobs/{exec_id}/result", "issue": "When this POST is the LAST pending check, the server runs AI synthesis INLINE inside the request handler (call chain: agent_job_result → _maybe_complete_investigation → _ai_synthesize_investigation). The HTTP request therefore blocks for ~10-30s. A real helper agent with a short HTTP timeout could time out and double-post. Consider running synthesis in a background task (asyncio.create_task / BackgroundTasks) and returning {ok:true} immediately."},
+      {"endpoint": "POST /api/events/{event_id}/investigate", "issue": "Returns 422 when the AI plan picks zero valid catalog checks (raise HTTPException 422 in investigate_event). This is reasonable but 422 wasn't in the spec — not tested as a failure, just flagging."}
+    ]
+  },
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": []
+  },
+  "test_report_links": [
+    "/app/backend/tests/backend_test.py",
+    "/app/test_reports/pytest/pytest_results.xml"
+  ],
+  "action_items": [
+    "(Optional) Move AI synthesis inside agent_job_result to a background task so the agent's POST returns immediately instead of blocking ~10-30s on the LLM call.",
+    "(Optional) Remove/skip test_diagnose_anthropic permanently or gate it behind an env flag once the anthropic key is recharged."
+  ],
+  "critical_code_review_comments": [
+    "_validate_check_request is well-defended (allowlist + per-param validator + extra-param rejection). Solid.",
+    "investigate_event silently skips checks whose params fail validation (continue) — good resilience; logged only via the 'reason' field of remaining checks. Consider returning the skipped count in the response for observability.",
+    "_maybe_complete_investigation is idempotent (early-return on status==complete/failed) — safe to call from both investigate_event and agent_job_result.",
+    "agent_job_result calls _record_check_result AND _maybe_complete_investigation in-band; if synthesis fails the result is already recorded (correct). But the http handler then blocks on the AI call — see minor issue above.",
+    "Mirror onto event.investigation includes the full checks[] payload — could grow large for long investigations but with the 8-check hard cap it's fine.",
+    "_run_server_check uses event['source'] and event['event_id'] directly for event_frequency — relies on these fields always being present (they are, per the EventIn model). No KeyError risk in current schema.",
+    "agent_jobs query filters by status in ['running','planning'] AND checks.status=='pending' — correctly excludes completed investigations. Inner loop re-filters by c['runs_on']=='agent', so server-side pending checks won't be returned (they shouldn't exist anyway because they're run inline, but defence in depth is good).",
+    "datetime.fromisoformat on event['time_created'] in related_events: handles ISO with TZ on Py 3.11+ ✓.",
+    "InvestigateRequest defaults provider='anthropic' (per build brief 'local default') but the build brief also notes anthropic is unavailable in this env — confusing default for users; consider making 'openai' the default OR making the default come from env."
+  ],
+  "updated_files": [
+    "/app/backend/tests/backend_test.py"
+  ],
+  "success_rate": {"backend": "100% (29/29 active; 1 skipped intentionally)", "frontend": "not tested (backend only)"},
+  "test_credentials": "N/A — no auth on any endpoint",
+  "seed_data_creation": "POST /api/seed/demo invoked via session-autouse fixture (DEMO-PC + 8 events). Tests post TEST-HOST heartbeat, TEST-METRICS metrics, and DEDUP-HOST events with a time-based record_id range to avoid cross-iteration collisions.",
+  "retest_needed": false,
+  "main_agent_can_self_test": true,
+  "context_for_next_testing_agent": "Pytest suite at /app/backend/tests/backend_test.py is now the canonical regression for SysSentry AI backend + Tier 1 Investigation. 30 tests, ~105s total runtime. AI calls use openai (gpt-5.2). Anthropic test auto-skips on 401 because the user's key is rotated. The agent-simulation test (TestAgentJobs::test_full_agent_simulation_dcom) targets DCOM 10016 — AI usually picks 1-2 agent-side checks (typically resolve_clsid + sometimes service_status); the test handles 0..N agent checks gracefully. If the AI ever picks only server-side checks for DCOM, the test short-circuits and asserts status==complete on the inline response. db.check_results grows by N per investigation (verified indirectly via agent_simulation completing successfully).",
+  "rca of the issue": "No production bugs. The two test-only fixes were: (1) test_events_ingest_and_dedupe used a fixed record_id range (99000+) so it would dedupe-collide with prior iterations — switched to time-based record_id; (2) test_diagnose_anthropic was hard-failing on 401 because the anthropic key is now rotated/empty — added pytest.skip on 401 with explanation. Neither indicates a backend defect."
+}
