@@ -120,13 +120,39 @@ pip install pywin32 psutil wmi requests
 
 ## 5 · Run it
 
-Easiest way: double-click these three files in order:
+The easiest way is the **one-click elevated launcher**.
 
-1. **`start_backend.bat`** → opens a window running FastAPI on http://localhost:8001
-2. **`start_frontend.bat`** → opens a window running React on http://localhost:3000
-3. **`start_helper_agent.bat`** → starts streaming your Event Logs into the dashboard
+### 5a · First-time setup (do this once)
 
-Then open **http://localhost:3000** in your browser. Within 30 seconds the helper-agent pill in the header will flip to **ONLINE** and your real Windows events will start appearing.
+1. Open the `C:\SysSentry` folder.
+2. Double-click **`setup_shortcut.bat`**. This creates a desktop shortcut named *SysSentry AI* that always launches with Administrator rights (one UAC prompt per launch).
+
+### 5b · Every time you want to run SysSentry
+
+Just double-click the **SysSentry AI** shortcut on your desktop, click *Yes* on the UAC prompt, and wait ~60 seconds. The launcher will:
+
+1. Check / start the **MongoDB** service.
+2. Start the **backend** in its own console window and wait until `http://localhost:8001/api/` responds.
+3. Start the **frontend** in its own console window (compiles for 30–60s).
+4. Start the **helper agent** in its own console window (it gets full hardware read access because the whole stack is elevated).
+5. Open `http://localhost:3000` in your default browser automatically.
+
+> **Important:** leave the three console windows open while SysSentry runs (you can minimize them). Closing one window stops that component. This is normal for dev servers.
+
+If you prefer to launch the pieces individually, the three `start_*.bat` scripts still exist:
+- `start_backend.bat`
+- `start_frontend.bat`
+- `start_helper_agent.bat`
+
+---
+
+## 5c · Why "Run as administrator"?
+
+The helper agent reads:
+- Windows Event Log (System / Application — works without admin).
+- **Tier 2 hardware health** signals (WHEA hardware errors, SMART counters, thermal events, GPU TDR history, NIC resets, battery wear).
+
+`Get-StorageReliabilityCounter` and some event-log areas only return complete data when the helper agent runs elevated. SysSentry never writes anything — it stays read-only — it just needs read access. One UAC click per launch is the trade-off for full diagnostics.
 
 ---
 

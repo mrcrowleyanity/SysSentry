@@ -35,6 +35,11 @@ import {
   CheckCircle,
   XCircle,
   CircleNotch,
+  Heartbeat,
+  Thermometer,
+  Network,
+  BatteryHigh,
+  ShieldWarning,
 } from "@phosphor-icons/react";
 
 const BACKEND_URL = process.env.REACT_APP_BACKEND_URL;
@@ -70,15 +75,26 @@ const Overline = ({ children, icon: Icon, action }) => (
   </div>
 );
 
-const StatTile = ({ label, value, sub, accent = "var(--accent)", testid }) => (
-  <div className="card-flat p-4" data-testid={testid}>
-    <div className="overline">{label}</div>
-    <div className="font-display text-3xl mt-2" style={{ color: accent }}>
-      {value}
+const StatTile = ({ label, value, sub, accent = "var(--accent)", testid, onClick }) => {
+  const interactive = typeof onClick === "function";
+  return (
+    <div
+      className={`card-flat p-4 ${interactive ? "cursor-pointer hover:border-[var(--accent)]" : ""}`}
+      data-testid={testid}
+      onClick={onClick}
+      role={interactive ? "button" : undefined}
+      tabIndex={interactive ? 0 : undefined}
+      onKeyDown={(e) => { if (interactive && (e.key === "Enter" || e.key === " ")) onClick(e); }}
+      style={{ transition: "border-color 200ms, transform 200ms" }}
+    >
+      <div className="overline">{label}</div>
+      <div className="font-display text-3xl mt-2" style={{ color: accent }}>
+        {value}
+      </div>
+      {sub && <div className="text-xs mt-1" style={{ color: "var(--text-1)" }}>{sub}</div>}
     </div>
-    {sub && <div className="text-xs mt-1" style={{ color: "var(--text-1)" }}>{sub}</div>}
-  </div>
-);
+  );
+};
 
 const Bar = ({ value = 0, color }) => (
   <div className="w-full h-1.5 mt-2" style={{ background: "var(--bg-2)" }}>
@@ -177,6 +193,7 @@ const scoreColor = (s) => {
 const NAV = [
   { key: "overview",  label: "Overview",   icon: Gauge },
   { key: "events",    label: "Event Logs", icon: ListMagnifyingGlass },
+  { key: "hardware",  label: "Hardware Health", icon: Heartbeat },
   { key: "optimize",  label: "Optimize",   icon: Wrench },
   { key: "specs",     label: "Spec Advisor", icon: GameController },
   { key: "agent",     label: "Helper Agent", icon: Plug },
@@ -217,7 +234,7 @@ const Sidebar = ({ active, setActive }) => (
     <div className="px-3 py-3 mt-2" style={{ borderTop: "1px solid var(--border)" }}>
       <div className="overline mb-2">Powered by</div>
       <div className="flex items-center gap-2 text-xs font-mono" style={{ color: "var(--text-1)" }}>
-        <Brain size={14} weight="duotone" /> GPT-5.2 · Claude Sonnet 4.5
+        <Brain size={14} weight="duotone" /> Claude Sonnet 4.5
       </div>
     </div>
   </aside>
@@ -318,20 +335,52 @@ const Overview = ({ metrics, scoreData, eventsSummary, onJump }) => {
         </div>
         <div className="divider-h my-4" />
         <Overline icon={CircuitBoard}>GPU</Overline>
-        <div className="text-sm font-display">
+        <div className="text-sm font-display truncate" title={metrics?.gpu?.name}>
           {metrics?.gpu?.name || "—"}
         </div>
-        <div className="text-xs mt-1" style={{ color: "var(--text-1)" }}>
-          {metrics?.gpu?.vram_gb ? `${metrics.gpu.vram_gb.toFixed(1)} GB VRAM` : ""}
-        </div>
+        {/* VRAM */}
+        {(metrics?.gpu?.vram_total_gb || metrics?.gpu?.vram_gb) ? (
+          <div className="text-xs mt-1 font-mono" style={{ color: "var(--text-1)" }}>
+            {metrics.gpu.vram_used_gb != null
+              ? `${metrics.gpu.vram_used_gb.toFixed(1)} / ${(metrics.gpu.vram_total_gb || metrics.gpu.vram_gb).toFixed(1)} GB VRAM`
+              : `${(metrics.gpu.vram_total_gb || metrics.gpu.vram_gb).toFixed(1)} GB VRAM`}
+            {metrics.gpu.driver_version ? ` · driver ${metrics.gpu.driver_version}` : ""}
+          </div>
+        ) : (
+          <div className="text-xs mt-1" style={{ color: "var(--text-2)" }}>
+            VRAM unavailable (helper agent needs nvidia-smi)
+          </div>
+        )}
+        {/* Live util + temp (new in Tier 2) */}
+        {(metrics?.gpu?.usage_percent != null || metrics?.gpu?.temp_c != null) && (
+          <>
+            <div className="flex items-baseline justify-between mt-3">
+              <span className="overline">Usage</span>
+              <span className="font-mono text-lg" style={{ color: metrics.gpu.usage_percent > 90 ? "var(--crit)" : "var(--accent)" }}>
+                {metrics.gpu.usage_percent != null ? `${metrics.gpu.usage_percent.toFixed(0)}%` : "—"}
+              </span>
+            </div>
+            <Bar value={metrics?.gpu?.usage_percent || 0} color={metrics?.gpu?.usage_percent > 90 ? "var(--crit)" : "var(--accent)"} />
+            {metrics?.gpu?.temp_c != null && (
+              <div className="flex items-baseline justify-between mt-3">
+                <span className="overline flex items-center gap-1"><Thermometer size={11} weight="bold" /> Temp</span>
+                <span className="font-mono text-sm" style={{
+                  color: metrics.gpu.temp_c >= 90 ? "var(--crit)" : metrics.gpu.temp_c >= 80 ? "var(--warn)" : "var(--accent)",
+                }}>
+                  {metrics.gpu.temp_c.toFixed(0)}°C
+                </span>
+              </div>
+            )}
+          </>
+        )}
       </div>
 
-      {/* Event summary tiles */}
+      {/* Event summary tiles — clickable, navigate to Event Logs pre-filtered */}
       <div className="lg:col-span-3 grid grid-cols-2 md:grid-cols-4 gap-4">
-        <StatTile testid="tile-critical" label="Critical · 24h" value={eventsSummary.critical} sub="reboots, hardware, BSOD" accent="var(--crit)" />
-        <StatTile testid="tile-error" label="Errors · 24h" value={eventsSummary.error} sub="crashes, services" accent="#FF6B5A" />
-        <StatTile testid="tile-warning" label="Warnings · 24h" value={eventsSummary.warning} sub="permissions, network" accent="var(--warn)" />
-        <StatTile testid="tile-info" label="Info Events" value={eventsSummary.info} sub="installs, updates" accent="var(--info)" />
+        <StatTile testid="tile-critical" label="Critical · 24h" value={eventsSummary.critical} sub="reboots, hardware, BSOD" accent="var(--crit)" onClick={() => onJump("events", { severity: "critical" })} />
+        <StatTile testid="tile-error" label="Errors · 24h" value={eventsSummary.error} sub="crashes, services" accent="#FF6B5A" onClick={() => onJump("events", { severity: "error" })} />
+        <StatTile testid="tile-warning" label="Warnings · 24h" value={eventsSummary.warning} sub="permissions, network" accent="var(--warn)" onClick={() => onJump("events", { severity: "warning" })} />
+        <StatTile testid="tile-info" label="Info Events" value={eventsSummary.info} sub="installs, updates" accent="var(--info)" onClick={() => onJump("events", { severity: "info" })} />
       </div>
 
       {/* Quick actions */}
@@ -359,11 +408,24 @@ const Overview = ({ metrics, scoreData, eventsSummary, onJump }) => {
 /* -------------------------------------------------------------------------- */
 /* Event Logs                                                                 */
 /* -------------------------------------------------------------------------- */
-const EventsView = ({ events, refresh, onDiagnose, diagnosing, provider, setProvider, onInvestigate, investigating, agentConnected }) => {
-  const [severity, setSeverity] = useState("all");
+const EventsView = ({ events, refresh, onDiagnose, diagnosing, onInvestigate, investigating, agentConnected, initialSeverity, onConsumedInitialSeverity }) => {
+  const [severity, setSeverity] = useState(initialSeverity || "all");
   const [logName, setLogName] = useState("all");
   const [search, setSearch] = useState("");
   const [selectedId, setSelectedId] = useState(null);
+
+  // If the parent passed in an initial severity (e.g. from clicking an Overview
+  // tile), apply it once and tell the parent to clear it so subsequent visits
+  // don't keep snapping back.
+  const initialSevRef = React.useRef(initialSeverity);
+  useEffect(() => {
+    if (initialSevRef.current) {
+      const v = initialSevRef.current;
+      initialSevRef.current = null;
+      setSeverity(v);
+      onConsumedInitialSeverity?.();
+    }
+  }, [onConsumedInitialSeverity]);
 
   // Re-resolve the selected event from the latest events list so investigation
   // progress / diagnosis updates show up live without a manual refresh.
@@ -484,8 +546,6 @@ const EventsView = ({ events, refresh, onDiagnose, diagnosing, provider, setProv
             close={() => setSelectedId(null)}
             onDiagnose={(provider) => onDiagnose(selected.id, provider)}
             diagnosing={diagnosing === selected.id}
-            provider={provider}
-            setProvider={setProvider}
             onInvestigate={(provider) => onInvestigate(selected.id, provider)}
             investigating={investigating === selected.id}
             agentConnected={agentConnected}
@@ -496,7 +556,7 @@ const EventsView = ({ events, refresh, onDiagnose, diagnosing, provider, setProv
   );
 };
 
-const EventDetail = ({ ev, close, onDiagnose, diagnosing, provider, setProvider, onInvestigate, investigating, agentConnected }) => {
+const EventDetail = ({ ev, close, onDiagnose, diagnosing, onInvestigate, investigating, agentConnected }) => {
   return (
     <div>
       <div className="flex items-start justify-between gap-3">
@@ -528,15 +588,11 @@ const EventDetail = ({ ev, close, onDiagnose, diagnosing, provider, setProvider,
       <Overline icon={Brain}>AI Diagnosis</Overline>
 
       <div className="flex flex-wrap items-center gap-2 mb-3">
-        <select data-testid="diagnose-provider-select" className="select" value={provider} onChange={(e) => setProvider(e.target.value)}>
-          <option value="openai">GPT-5.2 (OpenAI)</option>
-          <option value="anthropic">Claude Sonnet 4.5</option>
-        </select>
         <button
           className="btn"
           data-testid="diagnose-btn"
           disabled={diagnosing}
-          onClick={() => onDiagnose(provider)}
+          onClick={() => onDiagnose("anthropic")}
         >
           {diagnosing ? <><Sparkle size={14} /> Diagnosing…</> : <><Sparkle size={14} /> Translate & Diagnose</>}
         </button>
@@ -544,7 +600,7 @@ const EventDetail = ({ ev, close, onDiagnose, diagnosing, provider, setProvider,
           className="btn secondary"
           data-testid="investigate-btn"
           disabled={investigating}
-          onClick={() => onInvestigate(provider)}
+          onClick={() => onInvestigate("anthropic")}
           title={agentConnected ? "AI selects read-only checks; helper agent runs them; AI synthesizes root cause." : "Helper agent offline — only server-side checks will run."}
         >
           {investigating ? <><Detective size={14} /> Investigating…</> : <><Detective size={14} /> Investigate</>}
@@ -757,7 +813,7 @@ const InvestigationSection = ({ inv }) => {
 /* -------------------------------------------------------------------------- */
 /* Optimize                                                                   */
 /* -------------------------------------------------------------------------- */
-const OptimizeView = ({ provider, setProvider }) => {
+const OptimizeView = () => {
   const [focus, setFocus] = useState("all");
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(false);
@@ -768,7 +824,7 @@ const OptimizeView = ({ provider, setProvider }) => {
     setErr(null);
     setData(null);
     try {
-      const r = await api.post("/optimize/recommend", { provider, focus });
+      const r = await api.post("/optimize/recommend", { provider: "anthropic", focus });
       setData(r.data);
     } catch (e) {
       setErr(e?.response?.data?.detail || e.message);
@@ -796,13 +852,6 @@ const OptimizeView = ({ provider, setProvider }) => {
               <option value="startup">Startup programs</option>
               <option value="services">Windows services</option>
               <option value="memory">Memory & CPU hogs</option>
-            </select>
-          </div>
-          <div>
-            <div className="overline mb-1">AI Model</div>
-            <select data-testid="optimize-provider-select" className="select w-full" value={provider} onChange={(e) => setProvider(e.target.value)}>
-              <option value="openai">GPT-5.2 (OpenAI)</option>
-              <option value="anthropic">Claude Sonnet 4.5</option>
             </select>
           </div>
           <button data-testid="optimize-run-btn" className="btn w-full justify-center" onClick={run} disabled={loading}>
@@ -875,7 +924,7 @@ const RiskPill = ({ risk }) => {
 /* -------------------------------------------------------------------------- */
 /* Specs Advisor                                                              */
 /* -------------------------------------------------------------------------- */
-const SpecAdvisor = ({ provider, setProvider }) => {
+const SpecAdvisor = () => {
   const [name, setName] = useState("");
   const [type, setType] = useState("game");
   const [notes, setNotes] = useState("");
@@ -888,7 +937,7 @@ const SpecAdvisor = ({ provider, setProvider }) => {
     setLoading(true); setErr(null); setData(null);
     try {
       const r = await api.post("/specs/advisor", {
-        provider, program_name: name, program_type: type, notes,
+        provider: "anthropic", program_name: name, program_type: type, notes,
       });
       setData(r.data);
     } catch (e) {
@@ -926,13 +975,6 @@ const SpecAdvisor = ({ provider, setProvider }) => {
           <div>
             <div className="overline mb-1">Notes (optional)</div>
             <textarea data-testid="specs-notes-input" className="input w-full" rows={3} placeholder="e.g. competitive multiplayer, prefer 120 fps over visuals" value={notes} onChange={(e) => setNotes(e.target.value)} />
-          </div>
-          <div>
-            <div className="overline mb-1">AI Model</div>
-            <select data-testid="specs-provider-select" className="select w-full" value={provider} onChange={(e) => setProvider(e.target.value)}>
-              <option value="openai">GPT-5.2 (OpenAI)</option>
-              <option value="anthropic">Claude Sonnet 4.5</option>
-            </select>
           </div>
           <button data-testid="specs-run-btn" className="btn w-full justify-center" disabled={loading || !name.trim()} onClick={run}>
             <Lightning size={14} /> {loading ? "Analyzing…" : "Get Recommended Settings"}
@@ -1128,6 +1170,245 @@ const Row = ({ label, value }) => (
 );
 
 /* -------------------------------------------------------------------------- */
+/* Hardware Health (Tier 2)                                                   */
+/* -------------------------------------------------------------------------- */
+const COMPONENT_META = {
+  cpu:     { label: "CPU",          Icon: Cpu },
+  memory:  { label: "Memory",       Icon: Memory },
+  storage: { label: "Storage",      Icon: HardDrives },
+  gpu:     { label: "GPU",          Icon: MonitorPlay },
+  network: { label: "Network",      Icon: Network },
+  battery: { label: "Battery",      Icon: BatteryHigh },
+};
+
+const STATUS_COLOR = {
+  green: "var(--accent)",
+  amber: "var(--warn)",
+  red: "var(--crit)",
+  unknown: "var(--text-1)",
+};
+
+const STATUS_BG = {
+  green: "rgba(0,255,102,0.08)",
+  amber: "rgba(255,159,10,0.10)",
+  red: "rgba(255,59,48,0.12)",
+  unknown: "rgba(255,255,255,0.04)",
+};
+
+const HardwareCard = ({ name, card }) => {
+  const meta = COMPONENT_META[name] || { label: name, Icon: ShieldCheck };
+  const Icon = meta.Icon;
+  const status = card?.status || "unknown";
+  const color = STATUS_COLOR[status];
+  const [open, setOpen] = useState(false);
+  return (
+    <div
+      data-testid={`hw-card-${name}`}
+      className="card-flat p-4"
+      style={{ background: STATUS_BG[status], borderColor: status === "unknown" ? "var(--border)" : color }}
+    >
+      <div className="flex items-start justify-between gap-3">
+        <div className="flex items-center gap-3 min-w-0">
+          <Icon size={20} weight="duotone" color={color} />
+          <div className="min-w-0">
+            <div className="overline">{meta.label}</div>
+            <div
+              className="font-display font-black text-sm uppercase tracking-[0.18em]"
+              style={{ color }}
+              data-testid={`hw-status-${name}`}
+            >
+              {status}
+            </div>
+          </div>
+        </div>
+        <button className="btn ghost" onClick={() => setOpen(!open)} data-testid={`hw-toggle-${name}`}>
+          <CaretRight size={12} style={{ transform: open ? "rotate(90deg)" : "none", transition: "transform 200ms" }} />
+        </button>
+      </div>
+      <p className="text-sm mt-3" style={{ color: "var(--text-0)" }}>{card?.note}</p>
+      {open && (
+        <div className="mt-3 space-y-2">
+          {(card?.evidence || []).length > 0 && (
+            <ul className="text-xs space-y-1 font-mono" style={{ color: "var(--text-1)" }}>
+              {card.evidence.map((e, i) => <li key={i}>· {e}</li>)}
+            </ul>
+          )}
+          {card?.result && (
+            <pre className="p-2 font-mono text-[10px] scroll overflow-auto" style={{
+              background: "var(--bg-2)", border: "1px solid var(--border)", borderRadius: 2,
+              maxHeight: 220, whiteSpace: "pre-wrap",
+            }}>
+              {JSON.stringify(card.result, null, 2)}
+            </pre>
+          )}
+        </div>
+      )}
+    </div>
+  );
+};
+
+const HardwareView = ({ agent }) => {
+  const [scan, setScan] = useState(null);
+  const [loading, setLoading] = useState(false);
+  const [err, setErr] = useState(null);
+  const [polling, setPolling] = useState(false);
+
+  const loadLatest = useCallback(async () => {
+    try {
+      const r = await api.get("/hardware/scan/latest");
+      setScan(r.data || null);
+    } catch (e) {
+      console.error(e);
+    }
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    const t1 = setTimeout(() => { if (!cancelled) loadLatest(); }, 0);
+    return () => { cancelled = true; clearTimeout(t1); };
+  }, [loadLatest]);
+
+  // Poll while a scan is running.
+  useEffect(() => {
+    if (!scan || scan.status === "complete" || scan.status === "failed") return undefined;
+    let cancelled = false;
+    const startPoll = setTimeout(() => { if (!cancelled) setPolling(true); }, 0);
+    const tick = async () => {
+      if (cancelled) return;
+      try {
+        const r = await api.get(`/hardware/scan/${scan.id}`);
+        if (!cancelled) {
+          setScan(r.data);
+          if (r.data.status === "complete" || r.data.status === "failed") {
+            setPolling(false);
+          }
+        }
+      } catch (e) {
+        console.error(e);
+      }
+    };
+    const t = setInterval(tick, 3000);
+    return () => { cancelled = true; clearTimeout(startPoll); clearInterval(t); };
+  }, [scan]);
+
+  const startScan = async () => {
+    setLoading(true); setErr(null);
+    try {
+      const r = await api.post("/hardware/scan", {});
+      setScan(r.data);
+    } catch (e) {
+      setErr(e?.response?.data?.detail || e.message);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const elevated = scan?.elevated_at_start ?? agent?.elevated;
+  const components = scan?.components || {};
+  const progress = scan
+    ? `${scan.checks.filter((c) => c.status === "done" || c.status === "failed").length}/${scan.checks.length}`
+    : "0/0";
+
+  return (
+    <div className="space-y-6">
+      <div className="card p-5 scan-line" data-testid="hardware-header">
+        <Overline icon={Heartbeat}>Hardware Health · Read-only triage</Overline>
+        <div className="flex flex-wrap items-start gap-4 mt-2">
+          <div className="flex-1 min-w-[280px]">
+            <p className="text-sm" style={{ color: "var(--text-1)" }}>
+              Tier 2 reads genuine hardware signals — WHEA CPU/memory/PCIe errors, thermal throttling,
+              SMART counters, GPU temperatures and driver timeouts, NIC resets, battery wear — under
+              your real workload. Clean over time = strong evidence the hardware itself is healthy.
+              This is observation only; any recommended action is a manual step you decide on.
+            </p>
+            <div className="flex flex-wrap items-center gap-2 mt-3 text-[11px]">
+              {agent?.connected ? (
+                <span className="kbd sev-success" style={{ borderColor: "var(--accent)" }}>HELPER AGENT ONLINE</span>
+              ) : (
+                <span className="kbd sev-warning">HELPER AGENT OFFLINE</span>
+              )}
+              <span className="kbd">
+                {elevated === true ? "ELEVATED" : elevated === false ? "NOT ELEVATED" : "ELEVATION UNKNOWN"}
+              </span>
+              {agent?.is_laptop && <span className="kbd">LAPTOP</span>}
+            </div>
+            {elevated === false && (
+              <p className="text-[11px] mt-2 sev-warning">
+                Some hardware checks (SMART reliability counters, certain event logs) return richer
+                data when the helper agent is launched as Administrator. The scan still runs, just
+                with limited fields.
+              </p>
+            )}
+          </div>
+          <div className="flex flex-col items-end gap-2">
+            <button
+              data-testid="hardware-scan-btn"
+              className="btn"
+              onClick={startScan}
+              disabled={loading || !agent?.connected || polling}
+              title={agent?.connected ? "" : "Helper agent must be online to run hardware checks."}
+            >
+              <Lightning size={14} /> {polling ? "Scanning…" : loading ? "Queuing…" : scan ? "Re-run scan" : "Run hardware scan"}
+            </button>
+            {scan && (
+              <div className="text-[10px] font-mono" style={{ color: "var(--text-2)" }}>
+                {scan.status.toUpperCase()} · {progress} checks · {new Date(scan.created_at).toLocaleString()}
+              </div>
+            )}
+          </div>
+        </div>
+        {err && <div className="mt-3 text-xs sev-error">{err}</div>}
+      </div>
+
+      {!scan && (
+        <div className="card p-8 text-center" data-testid="hardware-empty">
+          <ShieldCheck size={28} weight="duotone" color="var(--accent)" />
+          <p className="mt-3 text-sm" style={{ color: "var(--text-1)" }}>
+            No scans yet. Click <span className="kbd">Run hardware scan</span> to queue the read-only
+            check battery on your machine.
+          </p>
+        </div>
+      )}
+
+      {scan && (
+        <>
+          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4" data-testid="hardware-grid">
+            {Object.entries(components).map(([k, card]) => (
+              <HardwareCard key={k} name={k} card={card} />
+            ))}
+            {Object.keys(components).length === 0 && (
+              <div className="text-sm" style={{ color: "var(--text-2)" }}>
+                Checks in progress… {progress}
+              </div>
+            )}
+          </div>
+
+          <div className="card p-5" data-testid="hardware-checks-detail">
+            <Overline icon={ListChecks}>Underlying checks</Overline>
+            <div className="space-y-2 mt-2">
+              {scan.checks.map((c) => {
+                const stat = CHECK_STATUS_ICON[c.status] || CHECK_STATUS_ICON.pending;
+                return (
+                  <div key={c.id} className="flex items-center gap-3 text-xs font-mono p-2"
+                       style={{ background: "var(--bg-2)", border: "1px solid var(--border)", borderRadius: 2 }}>
+                    <stat.Icon size={14} weight="bold" color={stat.color} />
+                    <span className="w-44">{c.check_id}</span>
+                    <span className="kbd">{c.runs_on}</span>
+                    <span style={{ color: "var(--text-1)" }}>{c.status}</span>
+                    {c.error && <span className="sev-error truncate flex-1">· {c.error}</span>}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </>
+      )}
+    </div>
+  );
+};
+
+
+/* -------------------------------------------------------------------------- */
 /* Main App                                                                   */
 /* -------------------------------------------------------------------------- */
 function App() {
@@ -1138,7 +1419,9 @@ function App() {
   const [events, setEvents] = useState([]);
   const [diagnosing, setDiagnosing] = useState(null);
   const [investigating, setInvestigating] = useState(null);
-  const [provider, setProvider] = useState("openai");
+  // Stores a pending severity filter handed to EventsView when the user clicks
+  // a 24h tile on the Overview.
+  const [pendingEventsSeverity, setPendingEventsSeverity] = useState(null);
 
   const fetchAll = useCallback(async () => {
     try {
@@ -1199,10 +1482,10 @@ function App() {
     return s;
   }, [events]);
 
-  const handleDiagnose = async (eventId, prov) => {
+  const handleDiagnose = async (eventId) => {
     setDiagnosing(eventId);
     try {
-      const r = await api.post(`/events/${eventId}/diagnose`, { provider: prov });
+      const r = await api.post(`/events/${eventId}/diagnose`, { provider: "anthropic" });
       setEvents((prev) => prev.map((e) => (e.id === eventId ? r.data : e)));
     } catch (e) {
       console.error(e);
@@ -1212,17 +1495,14 @@ function App() {
     }
   };
 
-  const handleInvestigate = async (eventId, prov) => {
+  const handleInvestigate = async (eventId) => {
     setInvestigating(eventId);
     try {
-      // 1. Kick off the investigation (server-side checks run inline).
-      const r = await api.post(`/events/${eventId}/investigate`, { provider: prov });
+      const r = await api.post(`/events/${eventId}/investigate`, { provider: "anthropic" });
       let inv = r.data;
-      // Attach to the event immediately so the UI shows progress.
       setEvents((prev) =>
         prev.map((e) => (e.id === eventId ? { ...e, investigation: inv } : e))
       );
-      // 2. Poll until complete (cap at ~2 min).
       const deadline = Date.now() + 120000;
       while (inv && inv.status !== "complete" && inv.status !== "failed" && Date.now() < deadline) {
         await new Promise((res) => setTimeout(res, 2500));
@@ -1243,6 +1523,11 @@ function App() {
     }
   };
 
+  const handleJump = (target, opts) => {
+    if (opts?.severity) setPendingEventsSeverity(opts.severity);
+    setActive(target);
+  };
+
   return (
     <div className="min-h-screen flex flex-col">
       <Header
@@ -1259,7 +1544,7 @@ function App() {
               metrics={metrics}
               scoreData={score}
               eventsSummary={eventsSummary}
-              onJump={setActive}
+              onJump={handleJump}
             />
           )}
           {active === "events" && (
@@ -1268,18 +1553,21 @@ function App() {
               refresh={fetchAll}
               onDiagnose={handleDiagnose}
               diagnosing={diagnosing}
-              provider={provider}
-              setProvider={setProvider}
               onInvestigate={handleInvestigate}
               investigating={investigating}
               agentConnected={!!agent?.connected}
+              initialSeverity={pendingEventsSeverity}
+              onConsumedInitialSeverity={() => setPendingEventsSeverity(null)}
             />
           )}
           {active === "optimize" && (
-            <OptimizeView provider={provider} setProvider={setProvider} />
+            <OptimizeView />
           )}
           {active === "specs" && (
-            <SpecAdvisor provider={provider} setProvider={setProvider} />
+            <SpecAdvisor />
+          )}
+          {active === "hardware" && (
+            <HardwareView agent={agent} />
           )}
           {active === "agent" && <AgentSetup agent={agent} refresh={fetchAll} />}
         </main>

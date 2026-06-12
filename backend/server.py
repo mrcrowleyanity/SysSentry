@@ -47,23 +47,18 @@ client = AsyncIOMotorClient(mongo_url)
 db = client[os.environ["DB_NAME"]]
 
 EMERGENT_LLM_KEY = os.environ.get("EMERGENT_LLM_KEY", "")
-OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", "").strip()
 ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "").strip()
 
 
 def _api_key_for(provider: str) -> str:
-    """Prefer user-supplied per-provider keys, fall back to Emergent Universal Key."""
-    if provider == "openai" and OPENAI_API_KEY:
-        return OPENAI_API_KEY
-    if provider == "anthropic" and ANTHROPIC_API_KEY:
+    """Prefer user-supplied Anthropic key, fall back to Emergent Universal Key."""
+    if ANTHROPIC_API_KEY:
         return ANTHROPIC_API_KEY
     return EMERGENT_LLM_KEY
 
 
 def _key_source(provider: str) -> str:
-    if provider == "openai" and OPENAI_API_KEY:
-        return "user_openai"
-    if provider == "anthropic" and ANTHROPIC_API_KEY:
+    if ANTHROPIC_API_KEY:
         return "user_anthropic"
     return "emergent_universal"
 
@@ -97,6 +92,8 @@ class AgentHeartbeat(BaseModel):
     hostname: str
     os_version: Optional[str] = None
     agent_version: Optional[str] = "1.0.0"
+    elevated: Optional[bool] = None              # Tier 2: agent running as Admin?
+    is_laptop: Optional[bool] = None             # used to hide battery card on desktops
 
 
 class AgentStatus(BaseModel):
@@ -105,6 +102,8 @@ class AgentStatus(BaseModel):
     os_version: Optional[str] = None
     last_seen: Optional[str] = None
     seconds_since_last_seen: Optional[float] = None
+    elevated: Optional[bool] = None
+    is_laptop: Optional[bool] = None
 
 
 class CPUInfo(BaseModel):
@@ -132,7 +131,12 @@ class DiskInfo(BaseModel):
 
 class GPUInfo(BaseModel):
     name: Optional[str] = None
-    vram_gb: Optional[float] = None
+    vram_gb: Optional[float] = None              # legacy / total VRAM
+    vram_total_gb: Optional[float] = None
+    vram_used_gb: Optional[float] = None
+    usage_percent: Optional[float] = None
+    temp_c: Optional[float] = None
+    driver_version: Optional[str] = None
 
 
 class StartupItem(BaseModel):
@@ -307,9 +311,13 @@ def _severity_bucket(level: str) -> str:
 
 
 def _default_model(provider: str) -> str:
-    if provider == "anthropic":
-        return "claude-sonnet-4-5-20250929"
-    return "gpt-5.2"
+    # Per Tier 2 build brief, Anthropic is the only provider.
+    return "claude-sonnet-4-5-20250929"
+
+
+def _resolve_provider(_requested: Optional[str]) -> str:
+    """Tier 2 brief: ignore the request's provider field; always use Anthropic."""
+    return "anthropic"
 
 
 async def _agent_doc():
@@ -348,29 +356,28 @@ async def _llm_json(
 ) -> dict:
     """Run a non-streaming LLM call and parse JSON output.
 
-    Strategy:
-      - If the user provided their own provider key (OPENAI_API_KEY / ANTHROPIC_API_KEY),
-        call that provider's official SDK directly. Works locally and in Emergent.
-      - Otherwise, fall back to the Emergent Universal Key via emergentintegrations
-        (only available inside the Emergent platform).
+    Tier 2 brief: Anthropic only. We ignore the requested provider, force
+    'anthropic', and call the official Anthropic SDK directly. Emergent
+    Universal Key is used as a fallback ONLY when running on the Emergent
+    platform (which preinstalls emergentintegrations); locally, the user's
+    own ANTHROPIC_API_KEY is required.
     """
+    provider = "anthropic"
+    model = model or _default_model(provider)
     api_key = _api_key_for(provider)
     if not api_key:
         raise HTTPException(
             status_code=400,
-            detail=f"No API key configured for provider '{provider}'. "
-                   "Set OPENAI_API_KEY / ANTHROPIC_API_KEY or EMERGENT_LLM_KEY in backend .env.",
+            detail="No Anthropic API key configured. Set ANTHROPIC_API_KEY in backend/.env.",
         )
 
     source = _key_source(provider)
 
     try:
-        if provider == "openai" and source != "emergent_universal":
-            text = await _call_openai_direct(api_key, model, system_message, user_message)
-        elif provider == "anthropic" and source != "emergent_universal":
-            text = await _call_anthropic_direct(api_key, model, system_message, user_message)
-        else:
+        if source == "emergent_universal":
             text = await _call_emergent(api_key, provider, model, system_message, user_message, session_id)
+        else:
+            text = await _call_anthropic_direct(api_key, model, system_message, user_message)
     except HTTPException:
         raise
     except Exception as e:
@@ -380,23 +387,21 @@ async def _llm_json(
             raise HTTPException(
                 status_code=402,
                 detail=(
-                    f"{provider.title()} account has insufficient credit. "
-                    f"Top up your {provider} billing or switch the provider dropdown to the other model. "
-                    f"(key source: {source})"
+                    "Anthropic account has insufficient credit. Top up your Anthropic billing "
+                    f"to keep AI features working. (key source: {source})"
                 ),
             ) from e
         if "invalid_api_key" in lower or "authentication" in lower or "401" in err_str:
             raise HTTPException(
                 status_code=401,
                 detail=(
-                    f"{provider.title()} rejected the API key. "
-                    f"Check your {provider.upper()}_API_KEY in backend .env. "
+                    "Anthropic rejected the API key. Check your ANTHROPIC_API_KEY in backend/.env. "
                     f"(key source: {source})"
                 ),
             ) from e
         raise HTTPException(
             status_code=502,
-            detail=f"{provider} call failed: {err_str[:300]}",
+            detail=f"Anthropic call failed: {err_str[:300]}",
         ) from e
 
     parsed = _parse_json_blob(text)
@@ -406,20 +411,6 @@ async def _llm_json(
             detail=f"LLM response was not valid JSON. Raw: {text[:300]}",
         )
     return parsed
-
-
-async def _call_openai_direct(api_key: str, model: str, system_message: str, user_message: str) -> str:
-    """Call OpenAI directly using the official SDK."""
-    from openai import AsyncOpenAI
-    client = AsyncOpenAI(api_key=api_key)
-    resp = await client.chat.completions.create(
-        model=model,
-        messages=[
-            {"role": "system", "content": system_message},
-            {"role": "user", "content": user_message},
-        ],
-    )
-    return resp.choices[0].message.content or ""
 
 
 async def _call_anthropic_direct(api_key: str, model: str, system_message: str, user_message: str) -> str:
@@ -452,7 +443,7 @@ async def _call_emergent(
             detail=(
                 "Emergent Universal Key is configured, but the `emergentintegrations` library "
                 "is not installed (it only runs on the Emergent platform). For local use, set "
-                "OPENAI_API_KEY or ANTHROPIC_API_KEY in backend/.env instead."
+                "ANTHROPIC_API_KEY in backend/.env instead."
             ),
         ) from e
     chat = LlmChat(
@@ -482,6 +473,8 @@ async def agent_heartbeat(hb: AgentHeartbeat):
         "hostname": hb.hostname,
         "os_version": hb.os_version,
         "agent_version": hb.agent_version,
+        "elevated": hb.elevated,
+        "is_laptop": hb.is_laptop,
         "last_seen": _iso(_now()),
     }
     await db.agent_state.replace_one({"_id": "agent"}, doc, upsert=True)
@@ -501,6 +494,8 @@ async def agent_status():
         os_version=doc.get("os_version"),
         last_seen=doc["last_seen"],
         seconds_since_last_seen=delta,
+        elevated=doc.get("elevated"),
+        is_laptop=doc.get("is_laptop"),
     )
 
 
@@ -670,9 +665,7 @@ async def diagnose_event(event_id: str, req: DiagnoseRequest):
     if not doc:
         raise HTTPException(status_code=404, detail="Event not found")
 
-    provider = req.provider.lower()
-    if provider not in ("openai", "anthropic"):
-        raise HTTPException(status_code=400, detail="provider must be openai or anthropic")
+    provider = _resolve_provider(req.provider)
     model = req.model or _default_model(provider)
 
     system_msg = (
@@ -733,7 +726,7 @@ async def optimize_recommend(req: OptimizeRequest):
             status_code=404,
             detail="No system metrics yet. Connect the helper agent first.",
         )
-    provider = req.provider.lower()
+    provider = _resolve_provider(req.provider)
     model = req.model or _default_model(provider)
 
     system_msg = (
@@ -784,7 +777,7 @@ async def specs_advisor(req: SpecAdvisorRequest):
             status_code=404,
             detail="No system metrics yet. Connect the helper agent first.",
         )
-    provider = req.provider.lower()
+    provider = _resolve_provider(req.provider)
     model = req.model or _default_model(provider)
 
     system_msg = (
@@ -912,7 +905,15 @@ async def seed_demo():
             {"mount": "C:", "total_gb": 931.5, "used_gb": 812.0, "free_gb": 119.5, "used_percent": 87.2},
             {"mount": "D:", "total_gb": 1863.0, "used_gb": 540.0, "free_gb": 1323.0, "used_percent": 29.0},
         ],
-        "gpu": {"name": "NVIDIA GeForce RTX 3070", "vram_gb": 8.0},
+        "gpu": {
+            "name": "NVIDIA GeForce RTX 3070",
+            "vram_gb": 8.0,
+            "vram_total_gb": 8.0,
+            "vram_used_gb": 4.2,
+            "usage_percent": 26.0,
+            "temp_c": 58.0,
+            "driver_version": "551.86",
+        },
         "uptime_seconds": 56700.0,
         "boot_time": _iso(now - timedelta(seconds=56700)),
         "startup_items": [
@@ -941,6 +942,8 @@ async def seed_demo():
             "hostname": hostname,
             "os_version": metrics["os_version"],
             "agent_version": "1.0.0-demo",
+            "elevated": True,
+            "is_laptop": False,
             "last_seen": _iso(now),
         },
         upsert=True,
@@ -974,14 +977,8 @@ async def seed_demo():
 
 @api_router.get("/llm/status")
 async def llm_status():
-    """Report which providers have a usable key. Never exposes the key itself."""
+    """Report Anthropic key availability. Never exposes the key itself."""
     return {
-        "openai": {
-            "key_source": _key_source("openai"),
-            "has_user_key": bool(OPENAI_API_KEY),
-            "available": bool(_api_key_for("openai")),
-            "default_model": _default_model("openai"),
-        },
         "anthropic": {
             "key_source": _key_source("anthropic"),
             "has_user_key": bool(ANTHROPIC_API_KEY),
@@ -1037,6 +1034,11 @@ def _v_int(v, lo: int, hi: int) -> int:
     if n < lo or n > hi:
         raise HTTPException(status_code=400, detail=f"Out of range [{lo},{hi}]: {n}")
     return n
+
+
+def _v_days(v) -> int:
+    """Days window helper for Tier 2 checks."""
+    return _v_int(v, 1, 365)
 
 
 # Catalog: id -> definition. `runs_on="server"` checks execute in-process here
@@ -1099,6 +1101,75 @@ CHECK_CATALOG: Dict[str, dict] = {
             "days_window": {"required": False, "validator": lambda v: _v_int(v, 1, 90), "default": 30},
         },
     },
+    # ----------------- Tier 2 hardware-health checks (all agent-side, read-only) -----------------
+    "whea_errors": {
+        "label": "WHEA hardware errors",
+        "description": "Read Windows Hardware Error Architecture events (CPU MCE, memory, PCIe, cache).",
+        "runs_on": "agent",
+        "tier": 2,
+        "component": "cpu",
+        "params": {
+            "days_window": {"required": False, "validator": _v_days, "default": 14},
+        },
+    },
+    "thermal_events": {
+        "label": "CPU thermal throttling",
+        "description": "Kernel-Processor-Power event ID 37 (processor was throttled due to thermal).",
+        "runs_on": "agent",
+        "tier": 2,
+        "component": "cpu",
+        "params": {
+            "days_window": {"required": False, "validator": _v_days, "default": 14},
+        },
+    },
+    "gpu_health": {
+        "label": "GPU health",
+        "description": "nvidia-smi util/temp/VRAM + Display 4101 driver-timeout (TDR) history.",
+        "runs_on": "agent",
+        "tier": 2,
+        "component": "gpu",
+        "params": {
+            "days_window": {"required": False, "validator": _v_days, "default": 30},
+        },
+    },
+    "memory_health": {
+        "label": "Memory health",
+        "description": "MemoryDiagnostics-Results events plus memory-category WHEA errors.",
+        "runs_on": "agent",
+        "tier": 2,
+        "component": "memory",
+        "params": {
+            "days_window": {"required": False, "validator": _v_days, "default": 60},
+        },
+    },
+    "storage_health": {
+        "label": "Storage / SMART health",
+        "description": "Get-PhysicalDisk reliability counters + disk error events (IDs 7/11/51/153).",
+        "runs_on": "agent",
+        "tier": 2,
+        "component": "storage",
+        "params": {
+            "days_window": {"required": False, "validator": _v_days, "default": 14},
+        },
+    },
+    "nic_health": {
+        "label": "Network adapter health",
+        "description": "NIC reset / media-disconnect events from NDIS / Intel e2f* sources.",
+        "runs_on": "agent",
+        "tier": 2,
+        "component": "network",
+        "params": {
+            "days_window": {"required": False, "validator": _v_days, "default": 14},
+        },
+    },
+    "battery_health": {
+        "label": "Battery wear (laptops)",
+        "description": "powercfg /batteryreport — design vs full-charge capacity.",
+        "runs_on": "agent",
+        "tier": 2,
+        "component": "battery",
+        "params": {},
+    },
 }
 
 
@@ -1110,6 +1181,8 @@ def _public_catalog() -> List[dict]:
             "label": defn["label"],
             "description": defn["description"],
             "runs_on": defn["runs_on"],
+            "tier": defn.get("tier", 1),
+            "component": defn.get("component"),
             "params": {
                 k: {
                     "required": p.get("required", False),
@@ -1391,9 +1464,7 @@ async def investigate_event(event_id: str, req: InvestigateRequest):
     if not event:
         raise HTTPException(status_code=404, detail="Event not found")
 
-    provider = req.provider.lower()
-    if provider not in ("openai", "anthropic"):
-        raise HTTPException(status_code=400, detail="provider must be openai or anthropic")
+    provider = _resolve_provider(req.provider)
     model = req.model or _default_model(provider)
 
     # 1. Ask AI to plan
@@ -1509,63 +1580,419 @@ async def get_event_investigation(event_id: str):
 # ---------------------------------------------------------------------------
 @api_router.get("/agent/jobs")
 async def agent_jobs(hostname: str = Query(...), limit: int = Query(20, le=50)):
-    """Return pending agent-side checks for this host. Agent polls this endpoint."""
+    """Return pending agent-side checks for this host. Agent polls this endpoint.
+
+    Searches BOTH `investigations` (Tier 1, AI-planned) and `hardware_scans`
+    (Tier 2, fixed batch). Tagged with `kind` so /jobs/{exec_id}/result can
+    route the result back to the right collection.
+    """
+    pending: List[dict] = []
+
     cur = db.investigations.find(
         {"hostname": hostname, "status": {"$in": ["running", "planning"]}, "checks.status": "pending"},
         {"_id": 0, "job_id": 1, "event_id": 1, "checks": 1},
     )
-    pending: List[dict] = []
     async for inv in cur:
         for c in inv.get("checks", []):
             if c["status"] == "pending" and c["runs_on"] == "agent":
                 pending.append({
+                    "kind": "investigation",
                     "job_id": inv["job_id"],
-                    "event_id": inv["event_id"],
+                    "event_id": inv.get("event_id"),
                     "exec_id": c["id"],
                     "check_id": c["check_id"],
                     "params": c.get("params") or {},
                 })
                 if len(pending) >= limit:
                     return {"jobs": pending}
+
+    cur = db.hardware_scans.find(
+        {"hostname": hostname, "status": "running", "checks.status": "pending"},
+        {"_id": 0, "id": 1, "checks": 1},
+    )
+    async for scan in cur:
+        for c in scan.get("checks", []):
+            if c["status"] == "pending" and c["runs_on"] == "agent":
+                pending.append({
+                    "kind": "hardware",
+                    "job_id": scan["id"],
+                    "event_id": None,
+                    "exec_id": c["id"],
+                    "check_id": c["check_id"],
+                    "params": c.get("params") or {},
+                })
+                if len(pending) >= limit:
+                    return {"jobs": pending}
+
     return {"jobs": pending}
+
+
+async def _maybe_complete_hardware_scan(scan_id: str):
+    scan = await db.hardware_scans.find_one({"id": scan_id}, {"_id": 0})
+    if not scan or scan.get("status") == "complete":
+        return
+    unfinished = [c for c in scan["checks"] if c["status"] in ("pending", "running")]
+    if unfinished:
+        return
+    rollup = _components_rollup(scan["checks"], scan.get("elevated_at_start"), scan.get("is_laptop"))
+    await db.hardware_scans.update_one(
+        {"id": scan_id},
+        {"$set": {
+            "status": "complete",
+            "completed_at": _iso(_now()),
+            "components": rollup["components"],
+            "overall": rollup["overall"],
+        }},
+    )
 
 
 @api_router.post("/agent/jobs/{exec_id}/result")
 async def agent_job_result(exec_id: str, payload: AgentCheckResultIn):
-    """Helper agent posts the result of a single check execution."""
+    """Helper agent posts the result of a single check execution.
+
+    Looks the exec_id up in BOTH `investigations` and `hardware_scans`.
+    """
+    # Try Tier 1 investigation first
     inv = await db.investigations.find_one({"checks.id": exec_id}, {"_id": 0})
-    if not inv:
-        raise HTTPException(status_code=404, detail="No investigation found for this exec_id")
-    # Update the specific execution
-    new_checks = []
-    target = None
-    for c in inv["checks"]:
-        if c["id"] == exec_id:
-            c["status"] = "done" if payload.success else "failed"
-            c["result"] = payload.result
-            c["error"] = payload.error
-            c["completed_at"] = _iso(_now())
-            target = c
-        new_checks.append(c)
-    if target is None:
-        raise HTTPException(status_code=404, detail="exec_id not found in investigation")
-    await db.investigations.update_one(
-        {"job_id": inv["job_id"]},
-        {"$set": {"checks": new_checks}},
-    )
-    await _record_check_result(
-        hostname=inv.get("hostname") or "unknown",
-        check_id=target["check_id"],
-        params=target.get("params") or {},
-        result=payload.result or {},
-        success=payload.success,
-        error=payload.error,
-    )
-    # Kick off completion (which may trigger the LLM synthesis) in the background
-    # so the agent's POST returns immediately instead of blocking ~10-30s on the
-    # AI call. This prevents short-timeout agent clients from double-posting.
-    asyncio.create_task(_maybe_complete_investigation(inv["job_id"]))
-    return {"ok": True}
+    if inv:
+        new_checks = []
+        target = None
+        for c in inv["checks"]:
+            if c["id"] == exec_id:
+                c["status"] = "done" if payload.success else "failed"
+                c["result"] = payload.result
+                c["error"] = payload.error
+                c["completed_at"] = _iso(_now())
+                target = c
+            new_checks.append(c)
+        if target is None:
+            raise HTTPException(status_code=404, detail="exec_id not found in investigation")
+        await db.investigations.update_one(
+            {"job_id": inv["job_id"]},
+            {"$set": {"checks": new_checks}},
+        )
+        await _record_check_result(
+            hostname=inv.get("hostname") or "unknown",
+            check_id=target["check_id"],
+            params=target.get("params") or {},
+            result=payload.result or {},
+            success=payload.success,
+            error=payload.error,
+        )
+        asyncio.create_task(_maybe_complete_investigation(inv["job_id"]))
+        return {"ok": True, "kind": "investigation"}
+
+    # Then Tier 2 hardware scan
+    scan = await db.hardware_scans.find_one({"checks.id": exec_id}, {"_id": 0})
+    if scan:
+        new_checks = []
+        target = None
+        for c in scan["checks"]:
+            if c["id"] == exec_id:
+                c["status"] = "done" if payload.success else "failed"
+                c["result"] = payload.result
+                c["error"] = payload.error
+                c["completed_at"] = _iso(_now())
+                target = c
+            new_checks.append(c)
+        await db.hardware_scans.update_one(
+            {"id": scan["id"]},
+            {"$set": {"checks": new_checks}},
+        )
+        await _record_check_result(
+            hostname=scan.get("hostname") or "unknown",
+            check_id=target["check_id"],
+            params=target.get("params") or {},
+            result=payload.result or {},
+            success=payload.success,
+            error=payload.error,
+        )
+        asyncio.create_task(_maybe_complete_hardware_scan(scan["id"]))
+        return {"ok": True, "kind": "hardware"}
+
+    raise HTTPException(status_code=404, detail="No job found for this exec_id")
+
+
+# ---------------------------------------------------------------------------
+# Hardware scan (Tier 2) — fixed batch of hardware-health checks, no AI plan
+# ---------------------------------------------------------------------------
+HARDWARE_CHECK_IDS = (
+    "whea_errors",
+    "thermal_events",
+    "gpu_health",
+    "memory_health",
+    "storage_health",
+    "nic_health",
+    "battery_health",
+)
+
+
+class HardwareScanRequest(BaseModel):
+    hostname: Optional[str] = None
+    include_battery: Optional[bool] = None  # auto-decide from agent state if None
+
+
+def _components_rollup(checks: List[dict], elevated: Optional[bool], is_laptop: Optional[bool]) -> dict:
+    """Deterministic per-component status from raw Tier 2 check results.
+
+    Rules are intentionally simple and conservative:
+      - any uncorrected WHEA → red
+      - any corrected WHEA / pending sector / TDR in window → amber
+      - clean check with data → green
+      - check failed to run → unknown
+    Each check's result is expected to include the structured dict produced by
+    the helper agent's _check_* functions (see syssentry_agent.py).
+    """
+    by_id = {c["check_id"]: c for c in checks}
+
+    def _take(check_id: str) -> tuple[Optional[dict], str]:
+        ex = by_id.get(check_id)
+        if not ex:
+            return None, "missing"
+        if ex.get("status") != "done":
+            return ex.get("result") or {}, "failed"
+        return ex.get("result") or {}, "done"
+
+    def _card(status: str, note: str, evidence: List[str], result: Optional[dict] = None) -> dict:
+        return {"status": status, "note": note, "evidence": evidence, "result": result}
+
+    # ------ CPU (whea_errors + thermal_events) ------
+    whea, whea_st = _take("whea_errors")
+    therm, therm_st = _take("thermal_events")
+    cpu_evidence: List[str] = []
+    cpu_status = "green"
+    cpu_note = "No CPU-level hardware errors and no thermal throttling in the window."
+    if whea_st == "done":
+        uncorr = int((whea or {}).get("uncorrected_count", 0))
+        corr = int((whea or {}).get("corrected_count", 0))
+        if uncorr > 0:
+            cpu_status = "red"
+            cpu_note = f"{uncorr} uncorrected WHEA hardware errors recorded."
+            cpu_evidence.append(f"WHEA uncorrected: {uncorr}")
+        elif corr > 0:
+            cpu_status = "amber"
+            cpu_note = f"{corr} corrected WHEA errors — hardware coped but is being stressed."
+            cpu_evidence.append(f"WHEA corrected: {corr}")
+        else:
+            cpu_evidence.append("WHEA clean")
+    else:
+        cpu_status = "unknown" if cpu_status == "green" else cpu_status
+        cpu_evidence.append(f"WHEA check {whea_st}")
+    if therm_st == "done":
+        tcount = int((therm or {}).get("count", 0))
+        if tcount > 0:
+            # Throttling alone shouldn't downgrade past red
+            cpu_status = "red" if cpu_status == "red" else "amber"
+            if "No CPU-level" in cpu_note:
+                cpu_note = f"CPU thermally throttled {tcount} time(s) — check cooling."
+            cpu_evidence.append(f"Thermal throttle events: {tcount}")
+        else:
+            cpu_evidence.append("No thermal throttling")
+    else:
+        cpu_evidence.append(f"Thermal check {therm_st}")
+
+    # ------ Memory ------
+    mem, mem_st = _take("memory_health")
+    mem_evidence: List[str] = []
+    mem_status = "green"
+    mem_note = "Memory diagnostics clean; no memory-category hardware errors."
+    if mem_st == "done":
+        fails = int((mem or {}).get("memdiag_failures", 0))
+        warnings = int((mem or {}).get("memdiag_warnings", 0))
+        whea_mem = int((mem or {}).get("whea_memory_count", 0))
+        if fails or whea_mem:
+            mem_status = "red"
+            mem_note = "Memory errors detected — run MemTest86, then reseat / replace RAM if it persists."
+        elif warnings:
+            mem_status = "amber"
+            mem_note = "Memory diagnostics produced warnings — investigate XMP/EXPO stability."
+        mem_evidence.append(f"MemDiag failures={fails}, warnings={warnings}, WHEA memory={whea_mem}")
+    else:
+        mem_status = "unknown"
+        mem_evidence.append(f"Memory check {mem_st}")
+
+    # ------ Storage ------
+    stor, stor_st = _take("storage_health")
+    stor_evidence: List[str] = []
+    stor_status = "green"
+    stor_note = "All physical disks report healthy SMART counters and no recent disk-class errors."
+    if stor_st == "done":
+        bad_drives = []
+        warn_drives = []
+        for d in (stor or {}).get("disks", []) or []:
+            health = (d.get("health_status") or "").lower()
+            realloc = int(d.get("reallocated_sectors", 0) or 0)
+            pending = int(d.get("pending_sectors", 0) or 0)
+            wear = d.get("wear_percent")
+            if health and health not in ("healthy", "ok") or realloc > 0 or pending > 0:
+                bad_drives.append(d.get("friendly_name") or d.get("device_id") or "?")
+            elif isinstance(wear, (int, float)) and wear >= 80:
+                warn_drives.append(f"{d.get('friendly_name') or '?'} wear={wear}%")
+        disk_evt = int((stor or {}).get("disk_error_events", 0) or 0)
+        if bad_drives:
+            stor_status = "red"
+            stor_note = "Drives showing SMART warnings: " + ", ".join(bad_drives)
+        elif disk_evt > 0 or warn_drives:
+            stor_status = "amber"
+            stor_note = "Storage shows early warning signs — back up important data soon."
+        stor_evidence.append(f"disk_error_events={disk_evt}, bad_drives={len(bad_drives)}, wear_warn={len(warn_drives)}")
+    else:
+        stor_status = "unknown"
+        stor_evidence.append(f"Storage check {stor_st}")
+
+    # ------ GPU ------
+    gpu, gpu_st = _take("gpu_health")
+    gpu_evidence: List[str] = []
+    gpu_status = "green"
+    gpu_note = "GPU temperatures and driver stability look healthy."
+    if gpu_st == "done":
+        tdrs = int((gpu or {}).get("tdr_count", 0) or 0)
+        live = (gpu or {}).get("live") or {}
+        temp = live.get("temp_c")
+        if tdrs >= 3 or (isinstance(temp, (int, float)) and temp >= 92):
+            gpu_status = "red"
+            gpu_note = "GPU has multiple driver timeouts or is running very hot — update driver / improve airflow."
+        elif tdrs >= 1 or (isinstance(temp, (int, float)) and temp >= 82):
+            gpu_status = "amber"
+            gpu_note = "GPU showed a driver timeout or elevated temperature — keep an eye on it."
+        gpu_evidence.append(f"TDR events={tdrs}; live temp={temp}°C; util={live.get('usage_percent')}%")
+    else:
+        gpu_status = "unknown"
+        gpu_evidence.append(f"GPU check {gpu_st}")
+
+    # ------ Network ------
+    nic, nic_st = _take("nic_health")
+    nic_evidence: List[str] = []
+    nic_status = "green"
+    nic_note = "Network adapter has no reset / disconnect events in the window."
+    if nic_st == "done":
+        resets = int((nic or {}).get("reset_events", 0) or 0)
+        disconns = int((nic or {}).get("disconnect_events", 0) or 0)
+        if resets + disconns >= 10:
+            nic_status = "red"
+            nic_note = f"{resets} adapter resets + {disconns} disconnects — driver or hardware issue."
+        elif resets + disconns >= 1:
+            nic_status = "amber"
+            nic_note = f"A few adapter resets/disconnects ({resets + disconns}) — monitor."
+        nic_evidence.append(f"resets={resets}, disconnects={disconns}")
+    else:
+        nic_status = "unknown"
+        nic_evidence.append(f"Network check {nic_st}")
+
+    # ------ Battery (laptops only) ------
+    bat, bat_st = _take("battery_health")
+    bat_card = None
+    if is_laptop is False:
+        bat_card = None
+    elif bat_st == "done" and (bat or {}).get("has_battery"):
+        wear = float((bat or {}).get("wear_percent", 0.0))
+        if wear >= 40:
+            bs, bn = "red", f"Battery wear {wear:.0f}% — capacity is significantly degraded."
+        elif wear >= 20:
+            bs, bn = "amber", f"Battery wear {wear:.0f}% — keep an eye on it."
+        else:
+            bs, bn = "green", f"Battery wear {wear:.0f}% — healthy."
+        bat_card = _card(bs, bn, [f"design={bat.get('design_capacity_mwh')}, full={bat.get('full_charge_capacity_mwh')}"], bat)
+    elif bat_st == "done" and not (bat or {}).get("has_battery"):
+        # No battery → desktop. Skip card entirely.
+        bat_card = None
+    elif bat_st in ("failed", "missing"):
+        # Unknown — only surface card if we actually expected one (laptops).
+        if is_laptop is True:
+            bat_card = _card("unknown", "Battery report check did not complete.", [f"battery check {bat_st}"], bat)
+
+    components = {
+        "cpu": _card(cpu_status, cpu_note, cpu_evidence, whea),
+        "memory": _card(mem_status, mem_note, mem_evidence, mem),
+        "storage": _card(stor_status, stor_note, stor_evidence, stor),
+        "gpu": _card(gpu_status, gpu_note, gpu_evidence, gpu),
+        "network": _card(nic_status, nic_note, nic_evidence, nic),
+    }
+    if bat_card is not None:
+        components["battery"] = bat_card
+
+    # Overall: worst component wins.
+    rank = {"red": 0, "amber": 1, "unknown": 2, "green": 3}
+    worst = min((rank.get(c["status"], 2) for c in components.values()), default=3)
+    overall = {0: "red", 1: "amber", 2: "unknown", 3: "green"}[worst]
+
+    return {
+        "components": components,
+        "overall": overall,
+        "elevated": elevated,
+        "is_laptop": is_laptop,
+    }
+
+
+@api_router.post("/hardware/scan")
+async def hardware_scan(req: HardwareScanRequest):
+    """Queue all 7 Tier 2 hardware checks for the helper agent."""
+    agent = await _agent_doc()
+    hostname = req.hostname or (agent.get("hostname") if agent else None)
+    if not hostname:
+        raise HTTPException(
+            status_code=400,
+            detail="No helper agent connected. Start the helper agent on your PC first.",
+        )
+
+    is_laptop = agent.get("is_laptop") if agent else None
+    elevated = agent.get("elevated") if agent else None
+
+    check_ids = [c for c in HARDWARE_CHECK_IDS if not (c == "battery_health" and is_laptop is False)]
+    if req.include_battery is True and "battery_health" not in check_ids:
+        check_ids.append("battery_health")
+
+    now_iso = _iso(_now())
+    executions = []
+    for cid in check_ids:
+        params = _validate_check_request(cid, {})  # all defaults are fine
+        executions.append({
+            "id": str(uuid.uuid4()),
+            "check_id": cid,
+            "params": params,
+            "reason": "Hardware health scan (Tier 2)",
+            "runs_on": CHECK_CATALOG[cid]["runs_on"],
+            "status": "pending",
+            "result": None,
+            "error": None,
+            "queued_at": now_iso,
+            "started_at": None,
+            "completed_at": None,
+        })
+
+    job_id = str(uuid.uuid4())
+    doc = {
+        "id": job_id,
+        "kind": "hardware",
+        "hostname": hostname,
+        "status": "running",
+        "checks": executions,
+        "elevated_at_start": elevated,
+        "is_laptop": is_laptop,
+        "components": None,
+        "created_at": now_iso,
+        "completed_at": None,
+        "error": None,
+    }
+    await db.hardware_scans.insert_one({**doc})
+    return doc
+
+
+@api_router.get("/hardware/scan/latest")
+async def hardware_scan_latest(hostname: Optional[str] = None):
+    q = {}
+    if hostname:
+        q["hostname"] = hostname
+    doc = await db.hardware_scans.find_one(q, {"_id": 0}, sort=[("created_at", -1)])
+    return doc
+
+
+@api_router.get("/hardware/scan/{job_id}")
+async def hardware_scan_get(job_id: str):
+    doc = await db.hardware_scans.find_one({"id": job_id}, {"_id": 0})
+    if not doc:
+        raise HTTPException(status_code=404, detail="Scan not found")
+    return doc
 
 
 # ---------------------------------------------------------------------------
@@ -1640,6 +2067,7 @@ async def download_local_bundle():
             "start_frontend.bat",
             "start_helper_agent.bat",
             "start_all.bat",
+            "setup_shortcut.bat",
         ):
             fp = APP_ROOT / fname
             if fp.exists():

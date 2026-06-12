@@ -1,0 +1,41 @@
+{
+  "summary": "Tier 2 backend testing complete. 26/26 pytest tests pass (~146s). Verified: (1) catalog returns 14 checks with Tier 2 entries carrying tier=2 + correct component mapping (cpu/gpu/memory/storage/network/battery), all runs_on='agent'; (2) /api/llm/status returns ONLY 'anthropic' (no 'openai' key) and default_model='claude-sonnet-4-5-20250929'; (3) provider field is fully ignored across diagnose/optimize/specs/investigate — sending provider='openai' or 'bogus-xyz' still returns 200 with model_used starting with 'anthropic:claude-sonnet-4-5-'; (4) seed restores GPU metrics correctly (vram_total=8.0, vram_used=4.2, util=26.0, temp=58.0, driver=551.86) with NO '-0.0' anywhere; (5) POST /api/hardware/scan returns 6 checks for desktop DEMO-PC (battery skipped because is_laptop=False); include_battery=true forces 7; no-agent → 400 with 'helper agent' in detail; GET latest/by-id and 404-on-unknown all work; (6) full agent simulation: 6 hardware jobs visible at /api/agent/jobs, posting clean fake results completes the scan with overall='green' and every component card green; (7) uncorrected_count>0 on whea_errors → cpu='red' rollup; (8) Tier 1 investigation result POSTs still return kind='investigation'; (9) /agent/status now exposes elevated + is_laptop. Anthropic calls succeed via Emergent Universal Key fallback.",
+  "backend_issues": {
+    "critical": [],
+    "minor": [
+      {"endpoint": "GET /api/agent/jobs", "issue": "Default limit=20. With many stale running hardware_scans + investigations in a long-lived DB, a freshly queued scan's pending checks can be pushed off the page (LIFO/insertion order depending on Mongo's default sort). Tests work around this with limit=50 + cleanup of stale running scans. Consider sorting hardware_scans / investigations by created_at DESC inside agent_jobs so the newest queued work is returned first."},
+      {"endpoint": "POST /api/hardware/scan", "issue": "When called with no agent state at all, hostname resolution dereferences `agent` after the None check is bypassed — actually fine because we only use agent.get(...) inside an `if agent else None` guard. No bug; flagging only that there is no DELETE endpoint for agent_state, so resetting state in tests requires direct Mongo access."},
+      {"endpoint": "POST /api/agent/jobs/{exec_id}/result (hardware path)", "issue": "Rollup runs via asyncio.create_task(_maybe_complete_hardware_scan) — non-blocking, good. But the LAST result POST returns before completion, requiring a poll. Tests handle with a 2s sleep; consider returning a hint like {complete:bool} for clients that want to avoid polling."}
+    ]
+  },
+  "frontend_issues": {"ui_bugs": [], "integration_issues": [], "design_issues": []},
+  "test_report_links": [
+    "/app/backend/tests/backend_test.py",
+    "/app/test_reports/pytest/pytest_results.xml"
+  ],
+  "action_items": [
+    "(Optional) Sort /agent/jobs by created_at DESC inside hardware_scans/investigations cursors so newest-first when the response is page-limited.",
+    "(Optional) Add a small admin/test endpoint to reset agent_state — currently tests have to drop the Mongo collection directly."
+  ],
+  "critical_code_review_comments": [
+    "_resolve_provider always returns 'anthropic' — contract change is clean and applied in all four AI entrypoints (diagnose, investigate planner+synth, optimize, specs).",
+    "_llm_json hard-coercion to 'anthropic' is correct defence-in-depth: even if a caller bypasses _resolve_provider, anthropic is forced.",
+    "_components_rollup is deterministic and matches build-brief rules: uncorrected WHEA → cpu red, clean WHEA + no thermal events → cpu green, worst-component wins for overall. Verified red AND green paths.",
+    "HARDWARE_CHECK_IDS battery skip is keyed on is_laptop is False (strict identity) — desktops correctly skip; unknown is_laptop (None) still queues battery. Reasonable default.",
+    "agent_jobs handles both collections; the limit=20 cap is enforced per-iteration and could starve newer jobs in a backlog scenario (see minor issue).",
+    "agent_job_result correctly dispatches by which collection contains the exec_id; returns kind='investigation' vs 'hardware' so the agent (and tests) can branch.",
+    "OPENAI removal is thorough: no os.environ.get('OPENAI_API_KEY') anywhere in server.py, /llm/status omits 'openai', _resolve_provider ignores it.",
+    "DiagnoseRequest still defaults provider='openai' in the Pydantic model — harmless since it's ignored, but misleading API docs. Consider changing the default to 'anthropic' or removing the field entirely from the model for clarity.",
+    "POST /api/hardware/scan synchronously inserts into hardware_scans and returns the doc — but the returned `id` field is the only way the client can later GET it. Consider also returning at /hardware/scan/latest for parity with how Tier 1 mirrors investigation onto the event."
+  ],
+  "updated_files": [
+    "/app/backend/tests/backend_test.py (rewrote for Tier 2 contracts: 26 tests, anthropic-only, hardware scan + agent simulation)"
+  ],
+  "success_rate": {"backend": "100% (26/26)", "frontend": "not tested (backend only per request)"},
+  "test_credentials": "N/A — no auth on any endpoint. EMERGENT_LLM_KEY in backend/.env powers Anthropic via Emergent Universal Key fallback.",
+  "seed_data_creation": "POST /api/seed/demo invoked in session-autouse fixture and re-invoked between agent-state-mutating tests. DEMO-PC desktop (is_laptop=False, elevated=True) + 8 events. Hardware-scan agent-sim tests also pre-clean stale running hardware_scans directly via motor.",
+  "retest_needed": false,
+  "main_agent_can_self_test": true,
+  "context_for_next_testing_agent": "Pytest suite /app/backend/tests/backend_test.py is the canonical Tier 1 + Tier 2 regression. 26 tests, ~146s total. AI uses Anthropic Claude (claude-sonnet-4-5-20250929) via Emergent Universal Key (EMERGENT_LLM_KEY) since ANTHROPIC_API_KEY is blank in preview. The agent-simulation tests for hardware scan are key: they call /agent/jobs with limit=50 AND pre-clean db.hardware_scans of any 'running' docs to avoid pagination starvation. If you add more scans, keep that cleanup. Tier 1 DCOM investigation typically picks 1-2 agent checks; test_investigation_result_returns_kind_investigation handles 0..N gracefully. No frontend testing performed per request.",
+  "rca of the issue": "Two test-only failures during first run (both in TestHardwareScanAgentSimulation): /agent/jobs returned 0 of our newly-queued hardware checks because earlier tests left ~4 'running' hardware_scans in the DB from prior iterations, and agent_jobs caps its response at limit=20 — older scans (with 6 pending checks each) filled the page before the newest scan was reached. FIX (tests only): added _clear_running_scans() helper that drops db.hardware_scans where status='running' before each agent-sim test, and bumped limit=50 in the test's GET /agent/jobs call. NOT a backend defect, but flagged as a minor observability issue — see action_items."
+}

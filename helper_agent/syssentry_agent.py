@@ -81,6 +81,39 @@ MIN_LEVEL = int(os.environ.get("SYSSENTRY_MIN_LEVEL", "3"))  # warnings+
 HOSTNAME = socket.gethostname()
 OS_VERSION = f"{platform.system()} {platform.release()} ({platform.version()})"
 
+
+def is_elevated() -> bool:
+    """Best-effort 'am I running as Administrator?' check (Windows only)."""
+    if not IS_WINDOWS or ctypes is None:
+        return False
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())  # type: ignore[attr-defined]
+    except Exception:
+        return False
+
+
+def detect_is_laptop() -> Optional[bool]:
+    """Heuristic: a 'laptop' is a Win32_Battery present + system chassis type."""
+    if wmi is None:
+        return None
+    try:
+        c = wmi.WMI()
+        batts = list(c.Win32_Battery())
+        if batts:
+            return True
+        # Chassis types 8,9,10,11,14,30,31,32 = laptop family
+        for sys_enc in c.Win32_SystemEnclosure():
+            for t in (sys_enc.ChassisTypes or []):
+                if int(t) in (8, 9, 10, 11, 14, 30, 31, 32):
+                    return True
+        return False
+    except Exception:
+        return None
+
+
+ELEVATED = is_elevated()
+IS_LAPTOP = detect_is_laptop()
+
 LEVEL_NAME = {
     0: "Information",
     1: "Critical",
@@ -143,7 +176,46 @@ def gather_startup_items() -> List[Dict[str, Any]]:
     return items
 
 
+def _run_nvidia_smi() -> Optional[Dict[str, Any]]:
+    """Read live GPU stats from nvidia-smi (no system changes). Returns None if not NVIDIA."""
+    try:
+        proc = subprocess.run(
+            [
+                "nvidia-smi",
+                "--query-gpu=name,driver_version,utilization.gpu,memory.used,memory.total,temperature.gpu",
+                "--format=csv,noheader,nounits",
+            ],
+            capture_output=True, text=True, shell=False, timeout=10,
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return None
+        # Take first GPU
+        line = proc.stdout.strip().splitlines()[0]
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) < 6:
+            return None
+        name, drv, util, mem_used, mem_total, temp = parts
+        return {
+            "name": name,
+            "driver_version": drv,
+            "usage_percent": float(util) if util.replace(".", "").isdigit() else None,
+            "vram_used_gb": round(float(mem_used) / 1024.0, 2) if mem_used.replace(".", "").isdigit() else None,
+            "vram_total_gb": round(float(mem_total) / 1024.0, 2) if mem_total.replace(".", "").isdigit() else None,
+            "vram_gb": round(float(mem_total) / 1024.0, 2) if mem_total.replace(".", "").isdigit() else None,
+            "temp_c": float(temp) if temp.replace(".", "").isdigit() else None,
+        }
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return None
+    except Exception:
+        return None
+
+
 def gather_gpu() -> Optional[Dict[str, Any]]:
+    """Prefer nvidia-smi for real values. Fall back to WMI for non-NVIDIA, but
+    skip the buggy 32-bit AdapterRAM field that returns -0.0 for >2 GB cards."""
+    nv = _run_nvidia_smi()
+    if nv:
+        return nv
     if wmi is None:
         return None
     try:
@@ -151,7 +223,15 @@ def gather_gpu() -> Optional[Dict[str, Any]]:
         for g in c.Win32_VideoController():
             return {
                 "name": g.Name,
-                "vram_gb": round((int(g.AdapterRAM) if g.AdapterRAM else 0) / (1024 ** 3), 2),
+                "driver_version": getattr(g, "DriverVersion", None),
+                # Do NOT trust Win32_VideoController.AdapterRAM — it's a 32-bit
+                # signed value that overflows for any modern GPU. Better to
+                # return None than to lie.
+                "vram_gb": None,
+                "vram_total_gb": None,
+                "vram_used_gb": None,
+                "usage_percent": None,
+                "temp_c": None,
             }
     except Exception:
         return None
@@ -402,13 +482,337 @@ def _check_driver_info(params: Dict[str, Any]) -> Dict[str, Any]:
     return {"pnputil_enum_devices": out}
 
 
+# ---------------------------------------------------------------------------
+# Tier 2 hardware-health checks — all read-only, allowlisted, no shell=True.
+# Some return richer data when run elevated; we degrade gracefully if not.
+# ---------------------------------------------------------------------------
+def _days_window(params: Dict[str, Any], default: int = 14) -> int:
+    v = params.get("days_window", default)
+    try:
+        n = int(v)
+    except Exception as e:
+        raise ValueError(f"bad days_window: {v!r}") from e
+    if n < 1 or n > 365:
+        raise ValueError(f"days_window out of range: {n}")
+    return n
+
+
+def _run_powershell(script: str, timeout: int = 30) -> Dict[str, Any]:
+    """Run a PowerShell snippet (read-only) and return raw stdout."""
+    return _run(
+        ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script],
+        timeout=timeout,
+    )
+
+
+def _check_whea_errors(params: Dict[str, Any]) -> Dict[str, Any]:
+    days = _days_window(params, 14)
+    script = (
+        f"$since = (Get-Date).AddDays(-{days}); "
+        "Get-WinEvent -FilterHashtable @{LogName='System'; ProviderName='Microsoft-Windows-WHEA-Logger'; StartTime=$since} "
+        "-ErrorAction SilentlyContinue | "
+        "Select-Object TimeCreated, Id, LevelDisplayName, Message | "
+        "ConvertTo-Json -Depth 3 -Compress"
+    )
+    out = _run_powershell(script)
+    rows: List[Dict[str, Any]] = []
+    if out["exit_code"] == 0 and out["stdout"].strip():
+        try:
+            import json as _json
+            data = _json.loads(out["stdout"])
+            if isinstance(data, dict):
+                data = [data]
+            rows = data or []
+        except Exception:
+            rows = []
+    uncorrected = 0
+    corrected = 0
+    components: Dict[str, int] = {}
+    samples = []
+    for r in rows[:50]:
+        msg = (r.get("Message") or "").lower()
+        lvl = (r.get("LevelDisplayName") or "").lower()
+        if "uncorrected" in msg or "fatal" in msg or "uncorrectable" in msg or lvl == "critical":
+            uncorrected += 1
+        else:
+            corrected += 1
+        for kw in ("processor", "memory", "pci", "cache", "platform"):
+            if kw in msg:
+                components[kw] = components.get(kw, 0) + 1
+        if len(samples) < 5:
+            samples.append({"time": r.get("TimeCreated"), "id": r.get("Id"), "level": r.get("LevelDisplayName"), "snippet": (r.get("Message") or "")[:240]})
+    return {
+        "days_window": days,
+        "total_count": len(rows),
+        "uncorrected_count": uncorrected,
+        "corrected_count": corrected,
+        "components": components,
+        "samples": samples,
+        "elevated": ELEVATED,
+        "raw": out,
+    }
+
+
+def _check_thermal_events(params: Dict[str, Any]) -> Dict[str, Any]:
+    days = _days_window(params, 14)
+    script = (
+        f"$since = (Get-Date).AddDays(-{days}); "
+        "Get-WinEvent -FilterHashtable @{LogName='System'; ProviderName='Microsoft-Windows-Kernel-Processor-Power'; Id=37; StartTime=$since} "
+        "-ErrorAction SilentlyContinue | "
+        "Select-Object TimeCreated, Id | ConvertTo-Json -Depth 2 -Compress"
+    )
+    out = _run_powershell(script)
+    rows: List[Dict[str, Any]] = []
+    if out["exit_code"] == 0 and out["stdout"].strip():
+        try:
+            import json as _json
+            data = _json.loads(out["stdout"])
+            if isinstance(data, dict):
+                data = [data]
+            rows = data or []
+        except Exception:
+            rows = []
+    return {
+        "days_window": days,
+        "count": len(rows),
+        "samples": [{"time": r.get("TimeCreated")} for r in rows[:10]],
+        "raw": out,
+    }
+
+
+def _check_gpu_health(params: Dict[str, Any]) -> Dict[str, Any]:
+    days = _days_window(params, 30)
+    live = _run_nvidia_smi() or {}
+    # TDRs: Display source, event id 4101 in the System log.
+    script = (
+        f"$since = (Get-Date).AddDays(-{days}); "
+        "Get-WinEvent -FilterHashtable @{LogName='System'; ProviderName='Display'; Id=4101; StartTime=$since} "
+        "-ErrorAction SilentlyContinue | "
+        "Select-Object TimeCreated, Id, Message | ConvertTo-Json -Depth 2 -Compress"
+    )
+    out = _run_powershell(script)
+    rows: List[Dict[str, Any]] = []
+    if out["exit_code"] == 0 and out["stdout"].strip():
+        try:
+            import json as _json
+            data = _json.loads(out["stdout"])
+            if isinstance(data, dict):
+                data = [data]
+            rows = data or []
+        except Exception:
+            rows = []
+    return {
+        "days_window": days,
+        "tdr_count": len(rows),
+        "tdr_samples": [{"time": r.get("TimeCreated"), "snippet": (r.get("Message") or "")[:200]} for r in rows[:10]],
+        "live": live,
+        "raw": out,
+    }
+
+
+def _check_memory_health(params: Dict[str, Any]) -> Dict[str, Any]:
+    days = _days_window(params, 60)
+    # MemoryDiagnostics-Results event log
+    script = (
+        f"$since = (Get-Date).AddDays(-{days}); "
+        "Get-WinEvent -LogName 'Microsoft-Windows-MemoryDiagnostics-Results/Debug', "
+        "             'Microsoft-Windows-MemoryDiagnostics-Results/Operational', "
+        "             System -ErrorAction SilentlyContinue | "
+        "Where-Object { $_.ProviderName -like '*MemoryDiagnostics*' -and $_.TimeCreated -ge $since } | "
+        "Select-Object TimeCreated, Id, LevelDisplayName, Message | ConvertTo-Json -Depth 2 -Compress"
+    )
+    out = _run_powershell(script)
+    rows: List[Dict[str, Any]] = []
+    if out["exit_code"] == 0 and out["stdout"].strip():
+        try:
+            import json as _json
+            data = _json.loads(out["stdout"])
+            if isinstance(data, dict):
+                data = [data]
+            rows = data or []
+        except Exception:
+            rows = []
+    failures = sum(1 for r in rows if (r.get("LevelDisplayName") or "").lower() in ("error", "critical"))
+    warnings = sum(1 for r in rows if (r.get("LevelDisplayName") or "").lower() == "warning")
+    # Memory-category WHEA — reuse the WHEA query but filter for "memory"
+    whea = _check_whea_errors({"days_window": days})
+    whea_mem = whea.get("components", {}).get("memory", 0)
+    return {
+        "days_window": days,
+        "memdiag_count": len(rows),
+        "memdiag_failures": failures,
+        "memdiag_warnings": warnings,
+        "whea_memory_count": whea_mem,
+        "samples": [{"time": r.get("TimeCreated"), "level": r.get("LevelDisplayName"), "snippet": (r.get("Message") or "")[:200]} for r in rows[:5]],
+        "raw": out,
+    }
+
+
+def _check_storage_health(params: Dict[str, Any]) -> Dict[str, Any]:
+    days = _days_window(params, 14)
+    # 1) SMART / reliability counters per physical disk
+    smart_script = (
+        "Get-PhysicalDisk | ForEach-Object { "
+        "  $d = $_; $r = $d | Get-StorageReliabilityCounter -ErrorAction SilentlyContinue; "
+        "  [PSCustomObject]@{ "
+        "    DeviceId=$d.DeviceId; FriendlyName=$d.FriendlyName; MediaType=$d.MediaType; "
+        "    HealthStatus=$d.HealthStatus; OperationalStatus=$d.OperationalStatus; "
+        "    SizeGB=[math]::Round($d.Size/1GB,2); "
+        "    Reallocated=$r.ReadErrorsUncorrected; Pending=$r.WriteErrorsUncorrected; "
+        "    Wear=$r.Wear; Temperature=$r.Temperature "
+        "  } "
+        "} | ConvertTo-Json -Depth 3 -Compress"
+    )
+    smart_out = _run_powershell(smart_script)
+    disks: List[Dict[str, Any]] = []
+    if smart_out["exit_code"] == 0 and smart_out["stdout"].strip():
+        try:
+            import json as _json
+            data = _json.loads(smart_out["stdout"])
+            if isinstance(data, dict):
+                data = [data]
+            for d in (data or []):
+                disks.append({
+                    "device_id": d.get("DeviceId"),
+                    "friendly_name": d.get("FriendlyName"),
+                    "media_type": d.get("MediaType"),
+                    "health_status": d.get("HealthStatus"),
+                    "operational_status": d.get("OperationalStatus"),
+                    "size_gb": d.get("SizeGB"),
+                    "reallocated_sectors": d.get("Reallocated") or 0,
+                    "pending_sectors": d.get("Pending") or 0,
+                    "wear_percent": d.get("Wear"),
+                    "temperature_c": d.get("Temperature"),
+                })
+        except Exception:
+            disks = []
+
+    # 2) Disk error events in window (IDs 7, 11, 51, 153 from source 'disk')
+    err_script = (
+        f"$since = (Get-Date).AddDays(-{days}); "
+        "Get-WinEvent -FilterHashtable @{LogName='System'; ProviderName='disk'; Id=7,11,51,153; StartTime=$since} "
+        "-ErrorAction SilentlyContinue | "
+        "Select-Object TimeCreated, Id, LevelDisplayName, Message | ConvertTo-Json -Depth 2 -Compress"
+    )
+    err_out = _run_powershell(err_script)
+    rows: List[Dict[str, Any]] = []
+    if err_out["exit_code"] == 0 and err_out["stdout"].strip():
+        try:
+            import json as _json
+            data = _json.loads(err_out["stdout"])
+            if isinstance(data, dict):
+                data = [data]
+            rows = data or []
+        except Exception:
+            rows = []
+    return {
+        "days_window": days,
+        "disks": disks,
+        "disk_error_events": len(rows),
+        "disk_error_samples": [{"time": r.get("TimeCreated"), "id": r.get("Id"), "snippet": (r.get("Message") or "")[:200]} for r in rows[:10]],
+        "elevated": ELEVATED,
+        "raw_smart_exit": smart_out["exit_code"],
+        "raw_events_exit": err_out["exit_code"],
+    }
+
+
+def _check_nic_health(params: Dict[str, Any]) -> Dict[str, Any]:
+    days = _days_window(params, 14)
+    # NDIS + Intel e2f* + Tcpip media events. Read-only.
+    script = (
+        f"$since = (Get-Date).AddDays(-{days}); "
+        "$providers = 'Microsoft-Windows-NDIS','e2fexpress','e2fnda','Tcpip'; "
+        "Get-WinEvent -FilterHashtable @{LogName='System'; ProviderName=$providers; StartTime=$since} "
+        "-ErrorAction SilentlyContinue | "
+        "Select-Object TimeCreated, Id, ProviderName, LevelDisplayName, Message | ConvertTo-Json -Depth 2 -Compress"
+    )
+    out = _run_powershell(script)
+    rows: List[Dict[str, Any]] = []
+    if out["exit_code"] == 0 and out["stdout"].strip():
+        try:
+            import json as _json
+            data = _json.loads(out["stdout"])
+            if isinstance(data, dict):
+                data = [data]
+            rows = data or []
+        except Exception:
+            rows = []
+    resets = 0
+    disconns = 0
+    for r in rows:
+        msg = (r.get("Message") or "").lower()
+        if "reset" in msg:
+            resets += 1
+        if "disconnected" in msg or "media disconnected" in msg or "link down" in msg:
+            disconns += 1
+    return {
+        "days_window": days,
+        "total_events": len(rows),
+        "reset_events": resets,
+        "disconnect_events": disconns,
+        "samples": [{"time": r.get("TimeCreated"), "id": r.get("Id"), "provider": r.get("ProviderName"), "snippet": (r.get("Message") or "")[:200]} for r in rows[:5]],
+        "raw": out,
+    }
+
+
+def _check_battery_health(params: Dict[str, Any]) -> Dict[str, Any]:
+    # Write the report to a temp dir we can read back. /batteryreport WRITES a
+    # file but does not change any configuration — read-only diagnostic.
+    import tempfile, os as _os
+    tmp_dir = tempfile.gettempdir()
+    out_html = _os.path.join(tmp_dir, "syssentry_battery.html")
+    out = _run(["powercfg", "/batteryreport", "/output", out_html], timeout=20)
+    has_battery = False
+    design = None
+    full = None
+    cycles = None
+    try:
+        if _os.path.exists(out_html):
+            with open(out_html, "r", encoding="utf-8", errors="ignore") as f:
+                html = f.read()
+            # Cheap parsing — look for the well-known capacity values.
+            import re as _re
+            m = _re.search(r"DESIGN CAPACITY.*?([\d,]+)\s*mWh", html, _re.I | _re.S)
+            if m:
+                has_battery = True
+                design = int(m.group(1).replace(",", ""))
+            m = _re.search(r"FULL CHARGE CAPACITY.*?([\d,]+)\s*mWh", html, _re.I | _re.S)
+            if m:
+                full = int(m.group(1).replace(",", ""))
+            m = _re.search(r"CYCLE COUNT.*?(\d+)", html, _re.I | _re.S)
+            if m:
+                cycles = int(m.group(1))
+    except Exception:
+        pass
+    wear_percent = None
+    if design and full:
+        wear_percent = round(max(0.0, (1.0 - (full / design))) * 100.0, 1)
+    return {
+        "has_battery": has_battery,
+        "design_capacity_mwh": design,
+        "full_charge_capacity_mwh": full,
+        "cycle_count": cycles,
+        "wear_percent": wear_percent or 0.0,
+        "raw_exit": out["exit_code"],
+    }
+
+
 # Strict dispatch table — anything not in this dict is refused.
 CHECK_DISPATCH: Dict[str, Callable[[Dict[str, Any]], Dict[str, Any]]] = {
+    # Tier 1
     "resolve_clsid": _check_resolve_clsid,
     "resolve_appid": _check_resolve_appid,
     "service_status": _check_service_status,
     "process_owner": _check_process_owner,
     "driver_info": _check_driver_info,
+    # Tier 2
+    "whea_errors": _check_whea_errors,
+    "thermal_events": _check_thermal_events,
+    "gpu_health": _check_gpu_health,
+    "memory_health": _check_memory_health,
+    "storage_health": _check_storage_health,
+    "nic_health": _check_nic_health,
+    "battery_health": _check_battery_health,
     # NOTE: related_events and event_frequency are server-side (Mongo reads),
     # so they will never appear in the agent's job queue.
 }
@@ -458,7 +862,9 @@ def heartbeat():
     post("/agent/heartbeat", {
         "hostname": HOSTNAME,
         "os_version": OS_VERSION,
-        "agent_version": "1.0.0",
+        "agent_version": "1.1.0",
+        "elevated": ELEVATED,
+        "is_laptop": IS_LAPTOP,
     })
 
 
