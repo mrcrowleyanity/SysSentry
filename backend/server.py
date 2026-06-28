@@ -2064,6 +2064,7 @@ async def download_local_bundle():
                 zf.write(p, arcname=arcname)
         # Top-level helper files
         for fname in (
+            "README.txt",                 # ← First-time setup guide (open this first)
             "README_LOCAL.md",
             "start_backend.bat",
             "start_frontend.bat",
