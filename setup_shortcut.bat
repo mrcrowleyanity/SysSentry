@@ -2,44 +2,65 @@
 REM ==========================================================================
 REM SysSentry AI - Create "Run as Administrator" Desktop Shortcut
 REM
-REM Double-click this file ONCE to create a desktop shortcut that always
-REM launches SysSentry elevated (one UAC prompt per launch). After that,
-REM you can ignore this file - just double-click the shortcut on your desktop.
+REM Double-click this file ONCE to create a desktop shortcut named
+REM "SysSentry AI" that always launches with Administrator rights (one UAC
+REM prompt per launch). After that, you can ignore this file and just
+REM double-click the shortcut on your desktop.
+REM
+REM Implementation notes
+REM   * Writes a small PowerShell script to %TEMP% and invokes it.
+REM     This avoids the caret/quote escaping minefield of inlining PS in BAT.
+REM   * Resolves the real Desktop via [Environment]::GetFolderPath("Desktop")
+REM     so it works on OneDrive-redirected desktops, not just
+REM     %USERPROFILE%\Desktop.
+REM   * Sets the "Run as Administrator" flag by flipping byte 0x15 in the .lnk
+REM     (bit 0x20). This is the documented post-create trick because the
+REM     WScript.Shell COM object can't set the flag directly.
 REM ==========================================================================
 
 setlocal
 set "SCRIPT_DIR=%~dp0"
 set "TARGET=%SCRIPT_DIR%start_all.bat"
-set "SHORTCUT=%USERPROFILE%\Desktop\SysSentry AI.lnk"
+set "PS1=%TEMP%\syssentry_make_shortcut.ps1"
 
-echo Creating desktop shortcut: %SHORTCUT%
+echo Creating "SysSentry AI" desktop shortcut...
 echo Target: %TARGET%
 
-REM Generate the .lnk via a tiny PowerShell snippet (built-in on Windows).
-powershell -NoProfile -ExecutionPolicy Bypass -Command ^
-  "$s = (New-Object -ComObject WScript.Shell).CreateShortcut('%SHORTCUT%'); ^
-   $s.TargetPath = '%TARGET%'; ^
-   $s.WorkingDirectory = '%SCRIPT_DIR%'; ^
-   $s.WindowStyle = 1; ^
-   $s.IconLocation = '%SystemRoot%\System32\shell32.dll,13'; ^
-   $s.Description = 'SysSentry AI — Windows Diagnostic Console'; ^
-   $s.Save(); ^
-   # Force the 'Run as Administrator' flag (byte 21, bit 0x20). ^
-   $b = [IO.File]::ReadAllBytes('%SHORTCUT%'); ^
-   $b[21] = $b[21] -bor 0x20; ^
-   [IO.File]::WriteAllBytes('%SHORTCUT%', $b);"
+REM Build the helper script line by line to avoid caret-escaping hell.
+> "%PS1%" echo $ErrorActionPreference = 'Stop'
+>>"%PS1%" echo $desktop = [Environment]::GetFolderPath('Desktop')
+>>"%PS1%" echo if (-not (Test-Path $desktop)) { New-Item -ItemType Directory -Path $desktop ^| Out-Null }
+>>"%PS1%" echo $shortcut = Join-Path $desktop 'SysSentry AI.lnk'
+>>"%PS1%" echo $wshell = New-Object -ComObject WScript.Shell
+>>"%PS1%" echo $s = $wshell.CreateShortcut($shortcut)
+>>"%PS1%" echo $s.TargetPath = '%TARGET%'
+>>"%PS1%" echo $s.WorkingDirectory = '%SCRIPT_DIR%'
+>>"%PS1%" echo $s.WindowStyle = 1
+>>"%PS1%" echo $s.IconLocation = "$env:SystemRoot\System32\shell32.dll,13"
+>>"%PS1%" echo $s.Description = 'SysSentry AI - Windows Diagnostic Console'
+>>"%PS1%" echo $s.Save()
+>>"%PS1%" echo $bytes = [IO.File]::ReadAllBytes($shortcut)
+>>"%PS1%" echo $bytes[0x15] = $bytes[0x15] -bor 0x20
+>>"%PS1%" echo [IO.File]::WriteAllBytes($shortcut, $bytes)
+>>"%PS1%" echo Write-Host ("Shortcut created: " + $shortcut)
+>>"%PS1%" echo Write-Host 'Run-as-Administrator flag set.'
 
-if errorlevel 1 (
+powershell -NoProfile -ExecutionPolicy Bypass -File "%PS1%"
+set "PS_EXIT=%ERRORLEVEL%"
+del "%PS1%" >nul 2>&1
+
+if not "%PS_EXIT%"=="0" (
     echo.
-    echo Failed to create shortcut. You can still launch SysSentry by
-    echo right-clicking start_all.bat and choosing "Run as administrator".
+    echo Failed to create the shortcut ^(PowerShell exit code %PS_EXIT%^).
+    echo You can still launch SysSentry by right-clicking start_all.bat and
+    echo choosing "Run as administrator".
     pause
     exit /b 1
 )
 
 echo.
-echo Done. A shortcut named "SysSentry AI" is now on your desktop and is
-echo configured to always run as Administrator (one UAC prompt per launch).
+echo Done. A "SysSentry AI" shortcut is on your desktop and is configured
+echo to always Run as Administrator ^(one UAC prompt per launch^).
 echo.
 pause
 endlocal

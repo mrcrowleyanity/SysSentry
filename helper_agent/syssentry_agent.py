@@ -37,6 +37,7 @@ import subprocess
 import sys
 import time
 import traceback
+import ctypes  # stdlib; needed for the Windows admin/elevation check below
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional
 
@@ -84,7 +85,7 @@ OS_VERSION = f"{platform.system()} {platform.release()} ({platform.version()})"
 
 def is_elevated() -> bool:
     """Best-effort 'am I running as Administrator?' check (Windows only)."""
-    if not IS_WINDOWS or ctypes is None:
+    if not IS_WINDOWS:
         return False
     try:
         return bool(ctypes.windll.shell32.IsUserAnAdmin())  # type: ignore[attr-defined]

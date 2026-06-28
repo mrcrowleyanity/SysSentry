@@ -46,7 +46,7 @@ if errorlevel 1 (
     pause
     exit /b 1
 )
-for /f "tokens=3" %%S in ('sc query MongoDB ^| findstr /R "STATE"') do set MONGO_STATE=%%S
+for /f "tokens=4" %%S in ('sc query MongoDB ^| findstr /R "STATE"') do set MONGO_STATE=%%S
 if /I not "!MONGO_STATE!"=="RUNNING" (
     echo       Starting MongoDB...
     net start MongoDB >nul 2>&1

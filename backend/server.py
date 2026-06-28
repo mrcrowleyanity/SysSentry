@@ -353,6 +353,7 @@ async def _llm_json(
     system_message: str,
     user_message: str,
     session_id: str,
+    max_tokens: int = 2048,
 ) -> dict:
     """Run a non-streaming LLM call and parse JSON output.
 
@@ -377,7 +378,7 @@ async def _llm_json(
         if source == "emergent_universal":
             text = await _call_emergent(api_key, provider, model, system_message, user_message, session_id)
         else:
-            text = await _call_anthropic_direct(api_key, model, system_message, user_message)
+            text = await _call_anthropic_direct(api_key, model, system_message, user_message, max_tokens=max_tokens)
     except HTTPException:
         raise
     except Exception as e:
@@ -413,13 +414,13 @@ async def _llm_json(
     return parsed
 
 
-async def _call_anthropic_direct(api_key: str, model: str, system_message: str, user_message: str) -> str:
+async def _call_anthropic_direct(api_key: str, model: str, system_message: str, user_message: str, max_tokens: int = 2048) -> str:
     """Call Anthropic directly using the official SDK."""
     from anthropic import AsyncAnthropic
     client = AsyncAnthropic(api_key=api_key)
     resp = await client.messages.create(
         model=model,
-        max_tokens=2048,
+        max_tokens=max_tokens,
         system=system_message,
         messages=[{"role": "user", "content": user_message}],
     )
@@ -763,6 +764,7 @@ async def optimize_recommend(req: OptimizeRequest):
         system_message=system_msg,
         user_message=user_msg,
         session_id=f"opt-{uuid.uuid4()}",
+        max_tokens=4096,  # optimize emits summary + 5 categories ⇒ larger budget
     )
     parsed["model_used"] = f"{provider}:{model}"
     parsed["generated_at"] = _iso(_now())
