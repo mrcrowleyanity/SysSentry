@@ -66,7 +66,7 @@ echo       Waiting for backend on http://localhost:8001/api/ ...
 set /a TRIES=0
 :wait_backend
 set /a TRIES+=1
-powershell -NoProfile -Command "try { (Invoke-WebRequest -UseBasicParsing http://localhost:8001/api/ -TimeoutSec 2).StatusCode } catch { 0 }" > "%TEMP%\_syssentry_status.txt" 2>nul
+powershell -NoProfile -Command "try { (Invoke-WebRequest -UseBasicParsing http://127.0.0.1:8001/api/ -TimeoutSec 2).StatusCode } catch { 0 }" > "%TEMP%\_syssentry_status.txt" 2>nul
 set /p BACKEND_STATUS=<"%TEMP%\_syssentry_status.txt"
 del "%TEMP%\_syssentry_status.txt" >nul 2>&1
 if "%BACKEND_STATUS%"=="200" (
@@ -99,7 +99,7 @@ echo [5/5] Waiting for frontend at http://localhost:3000 ...
 set /a TRIES=0
 :wait_frontend
 set /a TRIES+=1
-powershell -NoProfile -Command "try { (Invoke-WebRequest -UseBasicParsing http://localhost:3000 -TimeoutSec 2).StatusCode } catch { 0 }" > "%TEMP%\_syssentry_fe.txt" 2>nul
+powershell -NoProfile -Command "try { (Invoke-WebRequest -UseBasicParsing http://127.0.0.1:3000 -TimeoutSec 2).StatusCode } catch { 0 }" > "%TEMP%\_syssentry_fe.txt" 2>nul
 set /p FE_STATUS=<"%TEMP%\_syssentry_fe.txt"
 del "%TEMP%\_syssentry_fe.txt" >nul 2>&1
 if "%FE_STATUS%"=="200" (
