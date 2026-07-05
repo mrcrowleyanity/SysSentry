@@ -29,10 +29,10 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Dict, List, Optional
 
+import aiosqlite
 from dotenv import load_dotenv
 from fastapi import APIRouter, FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse, PlainTextResponse
-from motor.motor_asyncio import AsyncIOMotorClient
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.middleware.cors import CORSMiddleware
 
@@ -40,11 +40,293 @@ ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / ".env")
 
 # ---------------------------------------------------------------------------
-# Mongo
+# SQLite (replaces MongoDB) — one portable file next to the app, zero install
+# residue on a client PC. Override the location with SYSSENTRY_DB_PATH.
+#
+# Schema philosophy: each former Mongo collection becomes a table with real
+# columns ONLY for the fields the code filters/sorts on, plus a single JSON
+# TEXT `data` column holding the full document. Reads return json.loads(data),
+# so every API response keeps the exact same shape as before the migration.
 # ---------------------------------------------------------------------------
-mongo_url = os.environ["MONGO_URL"]
-client = AsyncIOMotorClient(mongo_url)
-db = client[os.environ["DB_NAME"]]
+DB_PATH = Path(os.environ.get("SYSSENTRY_DB_PATH") or (ROOT_DIR / "syssentry.db"))
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS events (
+    id           TEXT PRIMARY KEY,
+    time_created TEXT,
+    computer     TEXT,
+    severity     TEXT,
+    data         TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_events_time_created ON events(time_created);
+CREATE INDEX IF NOT EXISTS idx_events_computer     ON events(computer);
+
+CREATE TABLE IF NOT EXISTS investigations (
+    job_id TEXT PRIMARY KEY,
+    status TEXT,
+    data   TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS hardware_scans (
+    id         TEXT PRIMARY KEY,
+    created_at TEXT,
+    data       TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS system_metrics (
+    captured_at TEXT,
+    data        TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_metrics_captured_at ON system_metrics(captured_at);
+
+CREATE TABLE IF NOT EXISTS agent_state (
+    key  TEXT PRIMARY KEY,
+    data TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS check_results (
+    id   INTEGER PRIMARY KEY AUTOINCREMENT,
+    data TEXT NOT NULL
+);
+"""
+
+_db_conn: Optional[aiosqlite.Connection] = None
+
+
+async def _init_db() -> None:
+    """Open the SQLite file (creating it and its tables if missing)."""
+    global _db_conn
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    _db_conn = await aiosqlite.connect(DB_PATH)
+    await _db_conn.execute("PRAGMA journal_mode=WAL")
+    await _db_conn.executescript(_SCHEMA)
+    await _db_conn.commit()
+
+
+async def _close_db() -> None:
+    global _db_conn
+    if _db_conn is not None:
+        await _db_conn.close()
+        _db_conn = None
+
+
+def _dbc() -> aiosqlite.Connection:
+    if _db_conn is None:
+        raise RuntimeError("Database not initialized (startup event has not run).")
+    return _db_conn
+
+
+def _dumps(doc: dict) -> str:
+    return json.dumps(doc, default=str)
+
+
+async def _db_fetch_doc(sql: str, params=()) -> Optional[dict]:
+    """Run a SELECT whose first column is the JSON `data` blob; return one doc."""
+    async with _dbc().execute(sql, params) as cur:
+        row = await cur.fetchone()
+    return json.loads(row[0]) if row else None
+
+
+async def _db_fetch_docs(sql: str, params=()) -> List[dict]:
+    async with _dbc().execute(sql, params) as cur:
+        rows = await cur.fetchall()
+    return [json.loads(r[0]) for r in rows]
+
+
+async def _db_count(sql: str, params=()) -> int:
+    async with _dbc().execute(sql, params) as cur:
+        row = await cur.fetchone()
+    return int(row[0]) if row else 0
+
+
+async def _db_exec(sql: str, params=()) -> None:
+    await _dbc().execute(sql, params)
+    await _dbc().commit()
+
+
+async def _db_exec_many(sql: str, seq_of_params) -> None:
+    await _dbc().executemany(sql, seq_of_params)
+    await _dbc().commit()
+
+
+# --- agent_state (single row keyed "agent") --------------------------------
+async def _agent_state_put(doc: dict) -> None:
+    """Mongo replace_one(..., upsert=True) → INSERT ON CONFLICT DO UPDATE."""
+    await _db_exec(
+        "INSERT INTO agent_state (key, data) VALUES ('agent', ?) "
+        "ON CONFLICT(key) DO UPDATE SET data = excluded.data",
+        (_dumps(doc),),
+    )
+
+
+async def _agent_state_merge(fields: dict) -> None:
+    """Mongo update_one($set, upsert=True): merge fields into the single row."""
+    doc = await _db_fetch_doc("SELECT data FROM agent_state WHERE key = 'agent'") or {}
+    doc.update(fields)
+    await _agent_state_put(doc)
+
+
+# --- system_metrics ---------------------------------------------------------
+async def _metrics_insert(doc: dict) -> None:
+    await _db_exec(
+        "INSERT INTO system_metrics (captured_at, data) VALUES (?, ?)",
+        (doc["captured_at"], _dumps(doc)),
+    )
+
+
+async def _latest_metrics() -> Optional[dict]:
+    return await _db_fetch_doc(
+        "SELECT data FROM system_metrics ORDER BY captured_at DESC LIMIT 1"
+    )
+
+
+# --- events -----------------------------------------------------------------
+async def _events_insert_many(docs: List[dict]) -> None:
+    await _db_exec_many(
+        "INSERT INTO events (id, time_created, computer, severity, data) VALUES (?, ?, ?, ?, ?)",
+        [
+            (d["id"], d["time_created"], d.get("computer"), d["severity_bucket"], _dumps(d))
+            for d in docs
+        ],
+    )
+
+
+async def _event_by_id(event_id: str) -> Optional[dict]:
+    return await _db_fetch_doc("SELECT data FROM events WHERE id = ?", (event_id,))
+
+
+async def _event_set_field(event_id: str, field: str, value: dict) -> None:
+    """Mongo update_one($set: {field: subdoc}) → json_set on the data blob.
+
+    `field` is a trusted literal from our own code, never user input.
+    """
+    await _db_exec(
+        f"UPDATE events SET data = json_set(data, '$.{field}', json(?)) WHERE id = ?",
+        (_dumps(value), event_id),
+    )
+
+
+def _like_pattern(term: str) -> str:
+    """Substring match for SQLite LIKE (was Mongo $regex with re.escape)."""
+    escaped = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{escaped}%"
+
+
+# --- investigations / hardware_scans ----------------------------------------
+# Nested `checks[].id` / `checks[].status` lookups: we use SQLite's json_each()
+# to scan the checks array inside the JSON blob instead of maintaining a side-
+# index table. Rationale: this is a single-user local app with small job
+# counts, json_each is plenty fast at that scale, and it avoids the dual-write
+# consistency problem a side table would introduce (checks are rewritten
+# wholesale every time a result comes in).
+async def _inv_get(job_id: str) -> Optional[dict]:
+    return await _db_fetch_doc("SELECT data FROM investigations WHERE job_id = ?", (job_id,))
+
+
+async def _inv_insert(job: dict) -> None:
+    await _db_exec(
+        "INSERT INTO investigations (job_id, status, data) VALUES (?, ?, ?)",
+        (job["job_id"], job.get("status"), _dumps(job)),
+    )
+
+
+async def _inv_merge(job_id: str, fields: dict) -> None:
+    """Mongo update_one($set) → read-merge-write of the JSON doc (+ status col)."""
+    doc = await _inv_get(job_id)
+    if doc is None:
+        return
+    doc.update(fields)
+    await _db_exec(
+        "UPDATE investigations SET status = ?, data = ? WHERE job_id = ?",
+        (doc.get("status"), _dumps(doc), job_id),
+    )
+
+
+async def _inv_latest_for_event(event_id: str) -> Optional[dict]:
+    return await _db_fetch_doc(
+        "SELECT data FROM investigations WHERE json_extract(data, '$.event_id') = ? "
+        "ORDER BY json_extract(data, '$.created_at') DESC LIMIT 1",
+        (event_id,),
+    )
+
+
+async def _inv_by_exec_id(exec_id: str) -> Optional[dict]:
+    return await _db_fetch_doc(
+        "SELECT data FROM investigations WHERE EXISTS ("
+        "  SELECT 1 FROM json_each(investigations.data, '$.checks') AS je"
+        "  WHERE json_extract(je.value, '$.id') = ?"
+        ") LIMIT 1",
+        (exec_id,),
+    )
+
+
+async def _inv_with_pending_checks(hostname: str) -> List[dict]:
+    return await _db_fetch_docs(
+        "SELECT data FROM investigations "
+        "WHERE json_extract(data, '$.hostname') = ? AND status IN ('running', 'planning') "
+        "AND EXISTS ("
+        "  SELECT 1 FROM json_each(investigations.data, '$.checks') AS je"
+        "  WHERE json_extract(je.value, '$.status') = 'pending'"
+        ") ORDER BY json_extract(data, '$.created_at') DESC",
+        (hostname,),
+    )
+
+
+async def _hw_get(scan_id: str) -> Optional[dict]:
+    return await _db_fetch_doc("SELECT data FROM hardware_scans WHERE id = ?", (scan_id,))
+
+
+async def _hw_insert(doc: dict) -> None:
+    await _db_exec(
+        "INSERT INTO hardware_scans (id, created_at, data) VALUES (?, ?, ?)",
+        (doc["id"], doc.get("created_at"), _dumps(doc)),
+    )
+
+
+async def _hw_merge(scan_id: str, fields: dict) -> None:
+    doc = await _hw_get(scan_id)
+    if doc is None:
+        return
+    doc.update(fields)
+    await _db_exec(
+        "UPDATE hardware_scans SET data = ? WHERE id = ?",
+        (_dumps(doc), scan_id),
+    )
+
+
+async def _hw_latest(hostname: Optional[str] = None) -> Optional[dict]:
+    if hostname:
+        return await _db_fetch_doc(
+            "SELECT data FROM hardware_scans WHERE json_extract(data, '$.hostname') = ? "
+            "ORDER BY created_at DESC LIMIT 1",
+            (hostname,),
+        )
+    return await _db_fetch_doc(
+        "SELECT data FROM hardware_scans ORDER BY created_at DESC LIMIT 1"
+    )
+
+
+async def _hw_by_exec_id(exec_id: str) -> Optional[dict]:
+    return await _db_fetch_doc(
+        "SELECT data FROM hardware_scans WHERE EXISTS ("
+        "  SELECT 1 FROM json_each(hardware_scans.data, '$.checks') AS je"
+        "  WHERE json_extract(je.value, '$.id') = ?"
+        ") LIMIT 1",
+        (exec_id,),
+    )
+
+
+async def _hw_with_pending_checks(hostname: str) -> List[dict]:
+    return await _db_fetch_docs(
+        "SELECT data FROM hardware_scans "
+        "WHERE json_extract(data, '$.hostname') = ? "
+        "AND json_extract(data, '$.status') = 'running' "
+        "AND EXISTS ("
+        "  SELECT 1 FROM json_each(hardware_scans.data, '$.checks') AS je"
+        "  WHERE json_extract(je.value, '$.status') = 'pending'"
+        ") ORDER BY created_at DESC",
+        (hostname,),
+    )
 
 EMERGENT_LLM_KEY = os.environ.get("EMERGENT_LLM_KEY", "")
 ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "").strip()
@@ -321,7 +603,7 @@ def _resolve_provider(_requested: Optional[str]) -> str:
 
 
 async def _agent_doc():
-    return await db.agent_state.find_one({"_id": "agent"}, {"_id": 0})
+    return await _db_fetch_doc("SELECT data FROM agent_state WHERE key = 'agent'")
 
 
 def _parse_json_blob(text: str) -> Optional[dict]:
@@ -470,7 +752,6 @@ async def root():
 @api_router.post("/agent/heartbeat")
 async def agent_heartbeat(hb: AgentHeartbeat):
     doc = {
-        "_id": "agent",
         "hostname": hb.hostname,
         "os_version": hb.os_version,
         "agent_version": hb.agent_version,
@@ -478,7 +759,7 @@ async def agent_heartbeat(hb: AgentHeartbeat):
         "is_laptop": hb.is_laptop,
         "last_seen": _iso(_now()),
     }
-    await db.agent_state.replace_one({"_id": "agent"}, doc, upsert=True)
+    await _agent_state_put(doc)
     return {"ok": True, "last_seen": doc["last_seen"]}
 
 
@@ -505,34 +786,27 @@ async def agent_metrics(m: SystemMetricsIn):
     doc = m.model_dump()
     doc["id"] = str(uuid.uuid4())
     doc["captured_at"] = _iso(_now())
-    await db.system_metrics.insert_one({**doc})
+    await _metrics_insert(doc)
     # Also update agent heartbeat last_seen
-    await db.agent_state.update_one(
-        {"_id": "agent"},
+    await _agent_state_merge(
         {
-            "$set": {
-                "hostname": m.hostname,
-                "os_version": m.os_version,
-                "last_seen": _iso(_now()),
-            }
-        },
-        upsert=True,
+            "hostname": m.hostname,
+            "os_version": m.os_version,
+            "last_seen": _iso(_now()),
+        }
     )
     return {"ok": True, "id": doc["id"]}
 
 
 @api_router.get("/system/metrics", response_model=Optional[SystemMetricsOut])
 async def get_latest_metrics():
-    doc = await db.system_metrics.find_one(
-        {}, {"_id": 0}, sort=[("captured_at", -1)]
-    )
-    return doc
+    return await _latest_metrics()
 
 
 @api_router.get("/system/score")
 async def system_score():
     """Compute a simple health score (0-100) from latest metrics + recent events."""
-    metrics = await db.system_metrics.find_one({}, {"_id": 0}, sort=[("captured_at", -1)])
+    metrics = await _latest_metrics()
     score = 100
     factors: List[dict] = []
 
@@ -564,11 +838,13 @@ async def system_score():
 
     # recent critical / error events in last 24h
     cutoff = _iso(_now() - timedelta(hours=24))
-    crit = await db.events.count_documents(
-        {"severity_bucket": "critical", "time_created": {"$gte": cutoff}}
+    crit = await _db_count(
+        "SELECT COUNT(*) FROM events WHERE severity = ? AND time_created >= ?",
+        ("critical", cutoff),
     )
-    err = await db.events.count_documents(
-        {"severity_bucket": "error", "time_created": {"$gte": cutoff}}
+    err = await _db_count(
+        "SELECT COUNT(*) FROM events WHERE severity = ? AND time_created >= ?",
+        ("error", cutoff),
     )
     if crit:
         d = min(25, crit * 5)
@@ -595,13 +871,11 @@ async def agent_events(batch: EventBatchIn):
     for e in batch.events:
         # de-dupe on (hostname, log_name, record_id) when record_id present
         if e.record_id is not None:
-            existing = await db.events.find_one(
-                {
-                    "computer": e.computer or batch.hostname,
-                    "log_name": e.log_name,
-                    "record_id": e.record_id,
-                },
-                {"_id": 1},
+            existing = await _db_count(
+                "SELECT COUNT(*) FROM events WHERE computer = ? "
+                "AND json_extract(data, '$.log_name') = ? "
+                "AND json_extract(data, '$.record_id') = ?",
+                (e.computer or batch.hostname, e.log_name, e.record_id),
             )
             if existing:
                 skipped += 1
@@ -623,7 +897,7 @@ async def agent_events(batch: EventBatchIn):
         }
         docs.append(ev)
     if docs:
-        await db.events.insert_many(docs)
+        await _events_insert_many(docs)
         inserted = len(docs)
     return {"inserted": inserted, "skipped": skipped}
 
@@ -635,26 +909,38 @@ async def list_events(
     search: Optional[str] = Query(None),
     limit: int = Query(50, le=500),
 ):
-    q: dict = {}
+    where: List[str] = []
+    params: List = []
     if severity and severity != "all":
-        q["severity_bucket"] = severity
+        where.append("severity = ?")
+        params.append(severity)
     if log_name and log_name != "all":
-        q["log_name"] = log_name
+        where.append("json_extract(data, '$.log_name') = ?")
+        params.append(log_name)
     if search:
-        q["$or"] = [
-            {"message": {"$regex": re.escape(search), "$options": "i"}},
-            {"source": {"$regex": re.escape(search), "$options": "i"}},
+        # SQLite LIKE is case-insensitive for ASCII (same as $regex/$options:"i")
+        like = _like_pattern(search)
+        ors = [
+            "json_extract(data, '$.message') LIKE ? ESCAPE '\\'",
+            "json_extract(data, '$.source') LIKE ? ESCAPE '\\'",
         ]
+        params.extend([like, like])
         # event_id numeric match
         if search.isdigit():
-            q["$or"].append({"event_id": int(search)})
-    cursor = db.events.find(q, {"_id": 0}).sort("time_created", -1).limit(limit)
-    return await cursor.to_list(length=limit)
+            ors.append("json_extract(data, '$.event_id') = ?")
+            params.append(int(search))
+        where.append("(" + " OR ".join(ors) + ")")
+    sql = "SELECT data FROM events"
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    sql += " ORDER BY time_created DESC LIMIT ?"
+    params.append(limit)
+    return await _db_fetch_docs(sql, params)
 
 
 @api_router.get("/events/{event_id}", response_model=EventOut)
 async def get_event(event_id: str):
-    doc = await db.events.find_one({"id": event_id}, {"_id": 0})
+    doc = await _event_by_id(event_id)
     if not doc:
         raise HTTPException(status_code=404, detail="Event not found")
     return doc
@@ -662,7 +948,7 @@ async def get_event(event_id: str):
 
 @api_router.post("/events/{event_id}/diagnose", response_model=EventOut)
 async def diagnose_event(event_id: str, req: DiagnoseRequest):
-    doc = await db.events.find_one({"id": event_id}, {"_id": 0})
+    doc = await _event_by_id(event_id)
     if not doc:
         raise HTTPException(status_code=404, detail="Event not found")
 
@@ -711,7 +997,7 @@ async def diagnose_event(event_id: str, req: DiagnoseRequest):
         "model_used": f"{provider}:{model}",
         "generated_at": _iso(_now()),
     }
-    await db.events.update_one({"id": event_id}, {"$set": {"diagnosis": diagnosis}})
+    await _event_set_field(event_id, "diagnosis", diagnosis)
     doc["diagnosis"] = diagnosis
     return doc
 
@@ -721,7 +1007,7 @@ async def diagnose_event(event_id: str, req: DiagnoseRequest):
 # ---------------------------------------------------------------------------
 @api_router.post("/optimize/recommend")
 async def optimize_recommend(req: OptimizeRequest):
-    metrics = await db.system_metrics.find_one({}, {"_id": 0}, sort=[("captured_at", -1)])
+    metrics = await _latest_metrics()
     if not metrics:
         raise HTTPException(
             status_code=404,
@@ -773,7 +1059,7 @@ async def optimize_recommend(req: OptimizeRequest):
 
 @api_router.post("/specs/advisor")
 async def specs_advisor(req: SpecAdvisorRequest):
-    metrics = await db.system_metrics.find_one({}, {"_id": 0}, sort=[("captured_at", -1)])
+    metrics = await _latest_metrics()
     if not metrics:
         raise HTTPException(
             status_code=404,
@@ -934,25 +1220,22 @@ async def seed_demo():
         ],
         "captured_at": _iso(now),
     }
-    await db.system_metrics.insert_one({**metrics})
+    await _metrics_insert(metrics)
 
     # agent state
-    await db.agent_state.replace_one(
-        {"_id": "agent"},
+    await _agent_state_put(
         {
-            "_id": "agent",
             "hostname": hostname,
             "os_version": metrics["os_version"],
             "agent_version": "1.0.0-demo",
             "elevated": True,
             "is_laptop": False,
             "last_seen": _iso(now),
-        },
-        upsert=True,
+        }
     )
 
     # events
-    await db.events.delete_many({"computer": hostname})
+    await _db_exec("DELETE FROM events WHERE computer = ?", (hostname,))
     docs = []
     for i, e in enumerate(DEMO_EVENTS):
         t = now - timedelta(minutes=8 * i + 3)
@@ -972,7 +1255,7 @@ async def seed_demo():
             "diagnosis": None,
         })
     if docs:
-        await db.events.insert_many(docs)
+        await _events_insert_many(docs)
 
     return {"ok": True, "events": len(docs), "metrics_id": metrics["id"]}
 
@@ -1001,7 +1284,7 @@ async def llm_status():
 #     check, and the helper agent ALSO validates again before executing — defence
 #     in depth.
 #   * Every check is strictly READ-ONLY. No writes, no repairs, no config changes.
-#   * Every check result is time-stamped and stored in `db.check_results` so that
+#   * Every check result is time-stamped and stored in the `check_results` table so that
 #     Tier 3 (trend warnings) can mine history without any schema changes.
 # ---------------------------------------------------------------------------
 GUID_RE = re.compile(r"^\{?[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\}?$")
@@ -1236,15 +1519,12 @@ async def _run_server_check(check_id: str, params: dict, event: dict) -> dict:
             t0 = _now()
         lo = _iso(t0 - timedelta(minutes=minutes))
         hi = _iso(t0 + timedelta(minutes=minutes))
-        cur = db.events.find(
-            {
-                "computer": event.get("computer"),
-                "time_created": {"$gte": lo, "$lte": hi},
-                "id": {"$ne": event["id"]},
-            },
-            {"_id": 0, "id": 1, "log_name": 1, "source": 1, "event_id": 1, "level": 1, "time_created": 1, "message": 1},
-        ).sort("time_created", 1).limit(30)
-        rows = await cur.to_list(length=30)
+        rows = await _db_fetch_docs(
+            "SELECT data FROM events WHERE computer = ? "
+            "AND time_created >= ? AND time_created <= ? AND id != ? "
+            "ORDER BY time_created ASC LIMIT 30",
+            (event.get("computer"), lo, hi, event["id"]),
+        )
         return {
             "window_minutes": minutes,
             "count": len(rows),
@@ -1263,12 +1543,13 @@ async def _run_server_check(check_id: str, params: dict, event: dict) -> dict:
     if check_id == "event_frequency":
         days = params.get("days_window", 30)
         cutoff = _iso(_now() - timedelta(days=days))
-        count = await db.events.count_documents({
-            "computer": event.get("computer"),
-            "source": event["source"],
-            "event_id": event["event_id"],
-            "time_created": {"$gte": cutoff},
-        })
+        count = await _db_count(
+            "SELECT COUNT(*) FROM events WHERE computer = ? "
+            "AND json_extract(data, '$.source') = ? "
+            "AND json_extract(data, '$.event_id') = ? "
+            "AND time_created >= ?",
+            (event.get("computer"), event["source"], event["event_id"], cutoff),
+        )
         return {
             "days_window": days,
             "matches": count,
@@ -1280,16 +1561,19 @@ async def _run_server_check(check_id: str, params: dict, event: dict) -> dict:
 
 async def _record_check_result(*, hostname: str, check_id: str, params: dict, result: dict, success: bool, error: Optional[str]):
     """Append every check execution to a time-stamped history (Tier 3 substrate)."""
-    await db.check_results.insert_one({
-        "id": str(uuid.uuid4()),
-        "hostname": hostname,
-        "check_id": check_id,
-        "params": params,
-        "success": success,
-        "result": result,
-        "error": error,
-        "captured_at": _iso(_now()),
-    })
+    await _db_exec(
+        "INSERT INTO check_results (data) VALUES (?)",
+        (_dumps({
+            "id": str(uuid.uuid4()),
+            "hostname": hostname,
+            "check_id": check_id,
+            "params": params,
+            "success": success,
+            "result": result,
+            "error": error,
+            "captured_at": _iso(_now()),
+        }),),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1389,7 +1673,7 @@ async def _ai_synthesize_investigation(event: dict, checks: List[dict], provider
 
 async def _maybe_complete_investigation(job_id: str):
     """If all agent checks are settled, run server checks (already done) + AI synthesis."""
-    job = await db.investigations.find_one({"job_id": job_id}, {"_id": 0})
+    job = await _inv_get(job_id)
     if not job:
         return
     if job.get("status") in ("complete", "failed"):
@@ -1397,18 +1681,15 @@ async def _maybe_complete_investigation(job_id: str):
     unfinished = [c for c in job["checks"] if c["status"] in ("pending", "running")]
     if unfinished:
         # still waiting on the agent
-        await db.investigations.update_one(
-            {"job_id": job_id},
-            {"$set": {"status": "running"}},
-        )
+        await _inv_merge(job_id, {"status": "running"})
         return
     # All checks settled — run AI synthesis
-    await db.investigations.update_one({"job_id": job_id}, {"$set": {"status": "synthesizing"}})
-    event = await db.events.find_one({"id": job["event_id"]}, {"_id": 0})
+    await _inv_merge(job_id, {"status": "synthesizing"})
+    event = await _event_by_id(job["event_id"])
     if not event:
-        await db.investigations.update_one(
-            {"job_id": job_id},
-            {"$set": {"status": "failed", "error": "Event not found", "completed_at": _iso(_now())}},
+        await _inv_merge(
+            job_id,
+            {"status": "failed", "error": "Event not found", "completed_at": _iso(_now())},
         )
         return
     provider = job.get("provider", "anthropic")
@@ -1416,19 +1697,19 @@ async def _maybe_complete_investigation(job_id: str):
     try:
         synth = await _ai_synthesize_investigation(event, job["checks"], provider, model)
     except HTTPException as e:
-        await db.investigations.update_one(
-            {"job_id": job_id},
-            {"$set": {
+        await _inv_merge(
+            job_id,
+            {
                 "status": "failed",
                 "error": e.detail if isinstance(e.detail, str) else str(e.detail),
                 "completed_at": _iso(_now()),
-            }},
+            },
         )
         return
     except Exception as e:
-        await db.investigations.update_one(
-            {"job_id": job_id},
-            {"$set": {"status": "failed", "error": str(e)[:300], "completed_at": _iso(_now())}},
+        await _inv_merge(
+            job_id,
+            {"status": "failed", "error": str(e)[:300], "completed_at": _iso(_now())},
         )
         return
 
@@ -1443,11 +1724,12 @@ async def _maybe_complete_investigation(job_id: str):
         "references": synth.get("references", []) or [],
         "model_used": f"{provider}:{model}",
     }
-    await db.investigations.update_one({"job_id": job_id}, {"$set": update})
+    await _inv_merge(job_id, update)
     # Mirror onto the event so the dashboard can show the latest investigation at a glance.
-    await db.events.update_one(
-        {"id": job["event_id"]},
-        {"$set": {"investigation": {**update, "job_id": job_id, "checks": job["checks"]}}},
+    await _event_set_field(
+        job["event_id"],
+        "investigation",
+        {**update, "job_id": job_id, "checks": job["checks"]},
     )
 
 
@@ -1462,7 +1744,7 @@ async def investigation_catalog():
 
 @api_router.post("/events/{event_id}/investigate")
 async def investigate_event(event_id: str, req: InvestigateRequest):
-    event = await db.events.find_one({"id": event_id}, {"_id": 0})
+    event = await _event_by_id(event_id)
     if not event:
         raise HTTPException(status_code=404, detail="Event not found")
 
@@ -1527,7 +1809,7 @@ async def investigate_event(event_id: str, req: InvestigateRequest):
         "model_used": None,
         "error": None,
     }
-    await db.investigations.insert_one({**job})
+    await _inv_insert(job)
 
     # 3. Run server-side checks inline
     for exe in executions:
@@ -1555,23 +1837,19 @@ async def investigate_event(event_id: str, req: InvestigateRequest):
             exe["error"] = str(e)[:300]
         exe["completed_at"] = _iso(_now())
 
-    await db.investigations.update_one({"job_id": job_id}, {"$set": {"checks": executions}})
+    await _inv_merge(job_id, {"checks": executions})
 
     # 4. If the only checks were server-side, we can finish right now
     await _maybe_complete_investigation(job_id)
 
-    final = await db.investigations.find_one({"job_id": job_id}, {"_id": 0})
+    final = await _inv_get(job_id)
     return final
 
 
 @api_router.get("/events/{event_id}/investigation")
 async def get_event_investigation(event_id: str):
     """Return the latest investigation for this event (poll target for the UI)."""
-    doc = await db.investigations.find_one(
-        {"event_id": event_id},
-        {"_id": 0},
-        sort=[("created_at", -1)],
-    )
+    doc = await _inv_latest_for_event(event_id)
     if not doc:
         return None
     return doc
@@ -1590,11 +1868,7 @@ async def agent_jobs(hostname: str = Query(...), limit: int = Query(20, le=50)):
     """
     pending: List[dict] = []
 
-    cur = db.investigations.find(
-        {"hostname": hostname, "status": {"$in": ["running", "planning"]}, "checks.status": "pending"},
-        {"_id": 0, "job_id": 1, "event_id": 1, "checks": 1},
-    ).sort("created_at", -1)
-    async for inv in cur:
+    for inv in await _inv_with_pending_checks(hostname):
         for c in inv.get("checks", []):
             if c["status"] == "pending" and c["runs_on"] == "agent":
                 pending.append({
@@ -1608,11 +1882,7 @@ async def agent_jobs(hostname: str = Query(...), limit: int = Query(20, le=50)):
                 if len(pending) >= limit:
                     return {"jobs": pending}
 
-    cur = db.hardware_scans.find(
-        {"hostname": hostname, "status": "running", "checks.status": "pending"},
-        {"_id": 0, "id": 1, "checks": 1},
-    ).sort("created_at", -1)
-    async for scan in cur:
+    for scan in await _hw_with_pending_checks(hostname):
         for c in scan.get("checks", []):
             if c["status"] == "pending" and c["runs_on"] == "agent":
                 pending.append({
@@ -1630,22 +1900,19 @@ async def agent_jobs(hostname: str = Query(...), limit: int = Query(20, le=50)):
 
 
 async def _maybe_complete_hardware_scan(scan_id: str):
-    scan = await db.hardware_scans.find_one({"id": scan_id}, {"_id": 0})
+    scan = await _hw_get(scan_id)
     if not scan or scan.get("status") == "complete":
         return
     unfinished = [c for c in scan["checks"] if c["status"] in ("pending", "running")]
     if unfinished:
         return
     rollup = _components_rollup(scan["checks"], scan.get("elevated_at_start"), scan.get("is_laptop"))
-    await db.hardware_scans.update_one(
-        {"id": scan_id},
-        {"$set": {
-            "status": "complete",
-            "completed_at": _iso(_now()),
-            "components": rollup["components"],
-            "overall": rollup["overall"],
-        }},
-    )
+    await _hw_merge(scan_id, {
+        "status": "complete",
+        "completed_at": _iso(_now()),
+        "components": rollup["components"],
+        "overall": rollup["overall"],
+    })
 
 
 @api_router.post("/agent/jobs/{exec_id}/result")
@@ -1655,7 +1922,7 @@ async def agent_job_result(exec_id: str, payload: AgentCheckResultIn):
     Looks the exec_id up in BOTH `investigations` and `hardware_scans`.
     """
     # Try Tier 1 investigation first
-    inv = await db.investigations.find_one({"checks.id": exec_id}, {"_id": 0})
+    inv = await _inv_by_exec_id(exec_id)
     if inv:
         new_checks = []
         target = None
@@ -1669,10 +1936,7 @@ async def agent_job_result(exec_id: str, payload: AgentCheckResultIn):
             new_checks.append(c)
         if target is None:
             raise HTTPException(status_code=404, detail="exec_id not found in investigation")
-        await db.investigations.update_one(
-            {"job_id": inv["job_id"]},
-            {"$set": {"checks": new_checks}},
-        )
+        await _inv_merge(inv["job_id"], {"checks": new_checks})
         await _record_check_result(
             hostname=inv.get("hostname") or "unknown",
             check_id=target["check_id"],
@@ -1685,7 +1949,7 @@ async def agent_job_result(exec_id: str, payload: AgentCheckResultIn):
         return {"ok": True, "kind": "investigation"}
 
     # Then Tier 2 hardware scan
-    scan = await db.hardware_scans.find_one({"checks.id": exec_id}, {"_id": 0})
+    scan = await _hw_by_exec_id(exec_id)
     if scan:
         new_checks = []
         target = None
@@ -1697,10 +1961,7 @@ async def agent_job_result(exec_id: str, payload: AgentCheckResultIn):
                 c["completed_at"] = _iso(_now())
                 target = c
             new_checks.append(c)
-        await db.hardware_scans.update_one(
-            {"id": scan["id"]},
-            {"$set": {"checks": new_checks}},
-        )
+        await _hw_merge(scan["id"], {"checks": new_checks})
         await _record_check_result(
             hostname=scan.get("hostname") or "unknown",
             check_id=target["check_id"],
@@ -1976,22 +2237,18 @@ async def hardware_scan(req: HardwareScanRequest):
         "completed_at": None,
         "error": None,
     }
-    await db.hardware_scans.insert_one({**doc})
+    await _hw_insert(doc)
     return doc
 
 
 @api_router.get("/hardware/scan/latest")
 async def hardware_scan_latest(hostname: Optional[str] = None):
-    q = {}
-    if hostname:
-        q["hostname"] = hostname
-    doc = await db.hardware_scans.find_one(q, {"_id": 0}, sort=[("created_at", -1)])
-    return doc
+    return await _hw_latest(hostname)
 
 
 @api_router.get("/hardware/scan/{job_id}")
 async def hardware_scan_get(job_id: str):
-    doc = await db.hardware_scans.find_one({"id": job_id}, {"_id": 0})
+    doc = await _hw_get(job_id)
     if not doc:
         raise HTTPException(status_code=404, detail="Scan not found")
     return doc
@@ -2102,6 +2359,12 @@ app.add_middleware(
 )
 
 
+@app.on_event("startup")
+async def startup_db():
+    await _init_db()
+    logger.info("SQLite ready at %s", DB_PATH)
+
+
 @app.on_event("shutdown")
-async def shutdown_db_client():
-    client.close()
+async def shutdown_db():
+    await _close_db()

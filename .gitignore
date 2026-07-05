@@ -86,3 +86,11 @@ android-sdk/
 credentials.json
 *.key
 .credentials
+
+# Template with placeholder values only — safe (and needed) in the repo:
+!backend/.env.example
+
+# SQLite database (runtime data, lives next to the app)
+backend/syssentry.db
+backend/syssentry.db-wal
+backend/syssentry.db-shm

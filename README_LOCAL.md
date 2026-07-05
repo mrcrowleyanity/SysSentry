@@ -1,6 +1,6 @@
 # SysSentry AI — Local Windows Setup
 
-Run the entire app (frontend dashboard + backend API + helper agent) on **your own Windows PC**. No deployment, no internet hosting, no external dependencies beyond MongoDB and your AI API keys.
+Run the entire app (frontend dashboard + backend API + helper agent) on **your own Windows PC**. No deployment, no internet hosting, no database server — data lives in a single SQLite file (`backend\syssentry.db`) created automatically. The only external dependency is your AI API key.
 
 > **Tip:** the dashboard talks to the AI providers directly from your machine. Everything else stays local.
 
@@ -8,24 +8,22 @@ Run the entire app (frontend dashboard + backend API + helper agent) on **your o
 
 ## 1 · One-time install
 
-### a. Install MongoDB Community Server (free)
-- Download: https://www.mongodb.com/try/download/community
-- Pick **Windows x64 · MSI installer**, run it, keep all defaults.
-- It installs as a Windows service called **MongoDB** that auto-starts on boot.
-- You can verify it's running: open Services (`services.msc`) → look for **MongoDB Server**.
+> **No database install needed.** SysSentry stores everything in one portable
+> SQLite file, `backend\syssentry.db`, created on first start. To keep it
+> somewhere else, set `SYSSENTRY_DB_PATH` in `backend\.env`.
 
-### b. Install Python 3.11+
+### a. Install Python 3.11+
 - Download: https://www.python.org/downloads/windows/
 - ✅ Tick **"Add python.exe to PATH"** during install.
 
-### c. Install Node.js 18+ (LTS)
+### b. Install Node.js 18+ (LTS)
 - Download: https://nodejs.org/en/download
 - The installer also gives you `npm`. Then install `yarn`:
   ```powershell
   npm install -g yarn
   ```
 
-### d. Install Visual C++ Redistributable (required by `pywin32`)
+### c. Install Visual C++ Redistributable (required by `pywin32`)
 Most Windows PCs already have it. If not: https://aka.ms/vs/17/release/vc_redist.x64.exe
 
 ---
@@ -68,16 +66,22 @@ C:\SysSentry\
 Copy `backend\.env.example` to `backend\.env` and fill in **at least one** of the keys:
 
 ```ini
-MONGO_URL=mongodb://localhost:27017
-DB_NAME=syssentry
 CORS_ORIGINS=*
 
-# Use either your own provider keys (recommended for local use)…
-OPENAI_API_KEY=sk-...your_openai_key...
+# Optional — where to keep the SQLite database file
+# (default: backend\syssentry.db, right next to the app)
+# SYSSENTRY_DB_PATH=C:\SysSentry\syssentry.db
+
+# Your Anthropic key (recommended for local use)…
 ANTHROPIC_API_KEY=sk-ant-...your_anthropic_key...
 
-# …or leave them blank and use the Emergent Universal Key
+# …or leave it blank and use the Emergent Universal Key
 EMERGENT_LLM_KEY=
+
+# Optional — auto-report email (Gmail SMTP with an App Password)
+SYSSENTRY_SMTP_USER=
+SYSSENTRY_SMTP_APP_PASSWORD=
+SYSSENTRY_REPORT_TO=
 ```
 
 Where to get keys:
@@ -131,11 +135,10 @@ The easiest way is the **one-click elevated launcher**.
 
 Just double-click the **SysSentry AI** shortcut on your desktop, click *Yes* on the UAC prompt, and wait ~60 seconds. The launcher will:
 
-1. Check / start the **MongoDB** service.
-2. Start the **backend** in its own console window and wait until `http://localhost:8001/api/` responds.
-3. Start the **frontend** in its own console window (compiles for 30–60s).
-4. Start the **helper agent** in its own console window (it gets full hardware read access because the whole stack is elevated).
-5. Open `http://localhost:3000` in your default browser automatically.
+1. Start the **backend** in its own console window and wait until `http://localhost:8001/api/` responds (the SQLite database file is created automatically on first start).
+2. Start the **frontend** in its own console window (compiles for 30–60s).
+3. Start the **helper agent** in its own console window (it gets full hardware read access because the whole stack is elevated).
+4. Open `http://localhost:3000` in your default browser automatically.
 
 > **Important:** leave the three console windows open while SysSentry runs (you can minimize them). Closing one window stops that component. This is normal for dev servers.
 
@@ -171,7 +174,7 @@ You'll get `helper_agent\dist\SysSentryAgent.exe` — a single double-clickable 
 
 ## 7 · Auto-start everything on boot (optional)
 
-Use Windows Task Scheduler to run `start_all.bat` (also included) at logon. The script launches MongoDB (already a service), backend, frontend, and the helper agent.
+Use Windows Task Scheduler to run `start_all.bat` (also included) at logon. The script launches the backend, frontend, and the helper agent.
 
 ---
 
@@ -179,7 +182,7 @@ Use Windows Task Scheduler to run `start_all.bat` (also included) at logon. The 
 
 | Problem | Fix |
 | --- | --- |
-| `MongoNetworkError: connect ECONNREFUSED ::1:27017` | Open `services.msc` → start **MongoDB Server**. |
+| Backend won't start / database error | Delete or move `backend\syssentry.db` only if you're OK losing local history; it's recreated on the next start. Check `SYSSENTRY_DB_PATH` if you overrode it. |
 | Frontend says "Helper Agent OFFLINE" | Make sure `SYSSENTRY_URL` env var in the helper-agent terminal matches your backend (`http://localhost:8001`). |
 | Claude returns "credit balance too low" | Top up at https://console.anthropic.com/settings/billing — or switch the dropdown to GPT-5.2. |
 | `ImportError: No module named 'win32evtlog'` | Run `pip install pywin32` in the helper_agent venv. |
@@ -200,9 +203,9 @@ Use Windows Task Scheduler to run `start_all.bat` (also included) at logon. The 
                           │                                      │
               ┌───────────┼───────────┐                          │
               ▼           ▼           ▼                          │
-        MongoDB    syssentry_agent  AI providers (api.openai.com,│
-        :27017    (win32evtlog +     api.anthropic.com — outbound│
-                   psutil + wmi)     internet required)          │
+      syssentry.db  syssentry_agent  AI provider                 │
+      (SQLite file) (win32evtlog +   (api.anthropic.com —        │
+                     psutil + wmi)    outbound internet required)│
                                                                  │
                   └──────────────────────────────────────────────┘
 ```
