@@ -24,7 +24,10 @@ import json
 import logging
 import os
 import re
+import smtplib
+import ssl
 import uuid
+from email.message import EmailMessage
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -2252,6 +2255,218 @@ async def hardware_scan_get(job_id: str):
     if not doc:
         raise HTTPException(status_code=404, detail="Scan not found")
     return doc
+
+
+# ---------------------------------------------------------------------------
+# Auto-report email — mails the latest diagnostic via Gmail SMTP.
+#
+# Config comes from environment variables ONLY (never source code):
+#   SYSSENTRY_SMTP_USER          sending Gmail address
+#   SYSSENTRY_SMTP_APP_PASSWORD  16-char Gmail App Password
+#   SYSSENTRY_REPORT_TO          destination address (mailed directly)
+# ---------------------------------------------------------------------------
+# Host/port are Gmail by default; overridable only for testing against a
+# local SMTP server (they carry no secrets).
+SMTP_HOST = os.environ.get("SYSSENTRY_SMTP_HOST", "smtp.gmail.com")
+SMTP_PORT = int(os.environ.get("SYSSENTRY_SMTP_PORT", "587"))
+
+
+async def _event_severity_counts(cutoff: Optional[str] = None) -> Dict[str, int]:
+    sql = "SELECT severity, COUNT(*) FROM events"
+    params: tuple = ()
+    if cutoff:
+        sql += " WHERE time_created >= ?"
+        params = (cutoff,)
+    sql += " GROUP BY severity"
+    async with _dbc().execute(sql, params) as cur:
+        rows = await cur.fetchall()
+    return {r[0]: r[1] for r in rows}
+
+
+def _fmt_counts(counts: Dict[str, int]) -> str:
+    order = ["critical", "error", "warning", "info"]
+    parts = [f"{k}: {counts.get(k, 0)}" for k in order]
+    return ", ".join(parts) + f"  (total: {sum(counts.values())})"
+
+
+async def _build_diagnostic_report() -> dict:
+    """Gather the latest state of everything into a plain-text diagnostic."""
+    now = _now()
+    agent = await _agent_doc() or {}
+    metrics = await _latest_metrics() or {}
+    hostname = agent.get("hostname") or metrics.get("hostname") or "unknown-host"
+    score = await system_score()
+    counts_24h = await _event_severity_counts(_iso(now - timedelta(hours=24)))
+    counts_all = await _event_severity_counts()
+    recent = await _db_fetch_docs(
+        "SELECT data FROM events ORDER BY time_created DESC LIMIT 50"
+    )
+    scan = await _hw_latest()
+
+    lines: List[str] = []
+    add = lines.append
+    add("=" * 70)
+    add("SysSentry AI — diagnostic report")
+    add(f"Host:      {hostname}")
+    add(f"Generated: {_iso(now)}")
+    add("=" * 70)
+
+    add("")
+    add(f"HEALTH SCORE: {score['score']}/100 ({score['status']})")
+    for f in score.get("factors", []):
+        add(f"  - {f['name']}: {f['value']} ({f['delta']:+d})")
+
+    add("")
+    add("EVENT COUNTS")
+    add(f"  last 24h: {_fmt_counts(counts_24h)}")
+    add(f"  all time: {_fmt_counts(counts_all)}")
+
+    add("")
+    add("AGENT")
+    if agent:
+        add(f"  hostname:  {agent.get('hostname')}")
+        add(f"  os:        {agent.get('os_version')}")
+        add(f"  version:   {agent.get('agent_version')}")
+        add(f"  elevated:  {agent.get('elevated')}")
+        add(f"  last_seen: {agent.get('last_seen')}")
+    else:
+        add("  no helper agent has connected yet")
+
+    add("")
+    add("SYSTEM METRICS (latest snapshot)")
+    if metrics:
+        cpu = metrics.get("cpu") or {}
+        mem = metrics.get("memory") or {}
+        gpu = metrics.get("gpu") or {}
+        add(f"  captured:  {metrics.get('captured_at')}")
+        add(f"  cpu:       {cpu.get('name')} — {cpu.get('usage_percent')}% used")
+        add(f"  memory:    {mem.get('used_percent')}% of {mem.get('total_gb')} GB used")
+        for d in metrics.get("disks", []) or []:
+            add(f"  disk {d.get('mount')}:   {d.get('used_percent')}% used ({d.get('free_gb')} GB free)")
+        if gpu:
+            add(f"  gpu:       {gpu.get('name')} — {gpu.get('temp_c')}°C, {gpu.get('usage_percent')}% used")
+        add(f"  uptime:    {metrics.get('uptime_seconds')} s")
+    else:
+        add("  no metrics captured yet")
+
+    add("")
+    add("HARDWARE SCAN (latest)")
+    if scan:
+        add(f"  scanned:   {scan.get('created_at')}  status: {scan.get('status')}  overall: {scan.get('overall')}")
+        for name, card in (scan.get("components") or {}).items():
+            add(f"  {name:<8}  [{card.get('status')}] {card.get('note')}")
+    else:
+        add("  no hardware scan run yet")
+
+    add("")
+    add(f"RECENT EVENTS (newest first, up to 50 — showing {len(recent)})")
+    for e in recent:
+        add(f"  [{e.get('severity_bucket', '?').upper():<8}] {e.get('time_created')}  "
+            f"{e.get('log_name')}/{e.get('source')} (id {e.get('event_id')})")
+        add(f"             {(e.get('message') or '').strip()[:200]}")
+        diag = e.get("diagnosis")
+        if diag:
+            add(f"             AI diagnosis: {(diag.get('plain_english') or '')[:200]}")
+
+    add("")
+    add("=" * 70)
+    add("End of report. Generated locally by SysSentry AI.")
+
+    return {
+        "hostname": hostname,
+        "generated_at": now,
+        "text": "\n".join(lines),
+        "counts_24h": counts_24h,
+        "counts_all": counts_all,
+        "score": score,
+    }
+
+
+def _send_report_email(user: str, password: str, to_addr: str, report: dict) -> str:
+    """Blocking SMTP send (run via asyncio.to_thread). Returns the subject."""
+    hostname = report["hostname"]
+    generated: datetime = report["generated_at"]
+    subject = f"SysSentry report — {hostname} — {generated.date().isoformat()}"
+    attachment_name = f"syssentry_{hostname}_{generated.strftime('%Y%m%d_%H%M')}.txt"
+
+    score = report["score"]
+    body = (
+        f"SysSentry diagnostic report for {hostname}\n"
+        f"Generated: {_iso(generated)}\n"
+        f"\n"
+        f"Health score: {score['score']}/100 ({score['status']})\n"
+        f"Events last 24h: {_fmt_counts(report['counts_24h'])}\n"
+        f"Events all time: {_fmt_counts(report['counts_all'])}\n"
+        f"\n"
+        f"The full diagnostic is attached as {attachment_name}.\n"
+    )
+
+    msg = EmailMessage()
+    msg["Subject"] = subject
+    msg["From"] = user
+    msg["To"] = to_addr
+    msg.set_content(body)
+    msg.add_attachment(
+        report["text"],
+        subtype="plain",
+        filename=attachment_name,
+    )
+
+    with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=30) as smtp:
+        smtp.starttls(context=ssl.create_default_context())
+        smtp.login(user, password)
+        smtp.send_message(msg)
+    return subject
+
+
+@api_router.post("/report/email")
+async def email_report():
+    """Email the latest diagnostic to SYSSENTRY_REPORT_TO via Gmail SMTP."""
+    user = (os.environ.get("SYSSENTRY_SMTP_USER") or "").strip()
+    password = (os.environ.get("SYSSENTRY_SMTP_APP_PASSWORD") or "").strip()
+    to_addr = (os.environ.get("SYSSENTRY_REPORT_TO") or "").strip()
+    missing = [
+        name
+        for name, value in (
+            ("SYSSENTRY_SMTP_USER", user),
+            ("SYSSENTRY_SMTP_APP_PASSWORD", password),
+            ("SYSSENTRY_REPORT_TO", to_addr),
+        )
+        if not value
+    ]
+    if missing:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Email report is not configured. Missing environment variable(s): "
+                + ", ".join(missing)
+                + ". Set them in backend/.env (see .env.example)."
+            ),
+        )
+
+    report = await _build_diagnostic_report()
+
+    # NOTE: never log or echo the app password anywhere below.
+    try:
+        subject = await asyncio.to_thread(_send_report_email, user, password, to_addr, report)
+    except smtplib.SMTPAuthenticationError as e:
+        detail = e.smtp_error.decode("utf-8", "replace") if isinstance(e.smtp_error, bytes) else str(e.smtp_error)
+        raise HTTPException(
+            status_code=502,
+            detail=(
+                "Gmail rejected the login. Check SYSSENTRY_SMTP_USER and "
+                "SYSSENTRY_SMTP_APP_PASSWORD (must be a 16-character Gmail App "
+                f"Password, not your normal password). Server said: {detail[:200]}"
+            ),
+        ) from e
+    except (smtplib.SMTPException, OSError) as e:
+        raise HTTPException(
+            status_code=502,
+            detail=f"SMTP send failed ({e.__class__.__name__}): {str(e)[:300]}",
+        ) from e
+
+    logger.info("Report emailed to %s (subject: %s)", to_addr, subject)
+    return {"ok": True, "sent_to": to_addr, "subject": subject}
 
 
 # ---------------------------------------------------------------------------

@@ -515,3 +515,27 @@ class TestInvestigationAgentFlow:
             timeout=10,
         )
         assert r.status_code == 404
+
+
+# ---------------------------------------------------------------------------
+# Auto-report email
+# ---------------------------------------------------------------------------
+class TestReportEmail:
+    def test_report_email_configured_or_clear_error(self, client):
+        """Without the three SYSSENTRY_SMTP_*/REPORT_TO env vars the endpoint
+        must return a readable 400 naming the missing variables (never crash);
+        with them set it either sends (200) or surfaces a readable SMTP error
+        (502, e.g. bad app password)."""
+        r = client.post(f"{API}/report/email", timeout=90)
+        if r.status_code == 200:
+            d = r.json()
+            assert d["ok"] is True
+            assert d["sent_to"]
+            assert d["subject"].startswith("SysSentry report — ")
+        elif r.status_code == 400:
+            assert "Missing environment variable" in r.text
+            assert "SYSSENTRY_" in r.text
+        else:
+            assert r.status_code == 502, f"{r.status_code} {r.text}"
+            assert "SMTP" in r.text or "Gmail" in r.text
+
