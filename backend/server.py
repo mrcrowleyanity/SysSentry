@@ -2336,6 +2336,24 @@ def _fmt_counts(counts: Dict[str, int]) -> str:
     return ", ".join(parts) + f"  (total: {sum(counts.values())})"
 
 
+def _fmt_urgency_counts(counts: Dict[str, int]) -> str:
+    return (
+        f"Action now: {counts.get('act_now', 0)} · "
+        f"Address soon: {counts.get('act_soon', 0)} · "
+        f"Monitor: {counts.get('monitor', 0)} · "
+        f"Ignore: {counts.get('ignore', 0)}"
+    )
+
+
+def _subject_urgency_prefix(counts: Dict[str, int]) -> str:
+    """Highest urgency across the report drives a subject flag."""
+    if counts.get("act_now", 0) > 0:
+        return "⚠ ACTION NEEDED — "
+    if counts.get("act_soon", 0) > 0:
+        return "Address soon — "
+    return ""
+
+
 async def _build_diagnostic_report() -> dict:
     """Gather the latest state of everything into a plain-text diagnostic."""
     now = _now()
@@ -2349,6 +2367,17 @@ async def _build_diagnostic_report() -> dict:
         "SELECT data FROM events ORDER BY time_created DESC LIMIT 50"
     )
     scan = await _hw_latest()
+
+    # Urgency rollup across the diagnoses/investigations included in this
+    # report (drives the subject prefix + a summary line in the body).
+    urgency_counts = {level: 0 for level in URGENCY_LEVELS}
+    for e in recent:
+        for u in (
+            (e.get("diagnosis") or {}).get("urgency"),
+            (e.get("investigation") or {}).get("urgency"),
+        ):
+            if u in urgency_counts:
+                urgency_counts[u] += 1
 
     lines: List[str] = []
     add = lines.append
@@ -2367,6 +2396,7 @@ async def _build_diagnostic_report() -> dict:
     add("EVENT COUNTS")
     add(f"  last 24h: {_fmt_counts(counts_24h)}")
     add(f"  all time: {_fmt_counts(counts_all)}")
+    add(f"  urgency:  {_fmt_urgency_counts(urgency_counts)}")
 
     add("")
     add("AGENT")
@@ -2425,6 +2455,7 @@ async def _build_diagnostic_report() -> dict:
         "text": "\n".join(lines),
         "counts_24h": counts_24h,
         "counts_all": counts_all,
+        "urgency_counts": urgency_counts,
         "score": score,
     }
 
@@ -2433,7 +2464,8 @@ def _send_report_email(user: str, password: str, to_addr: str, report: dict) -> 
     """Blocking SMTP send (run via asyncio.to_thread). Returns the subject."""
     hostname = report["hostname"]
     generated: datetime = report["generated_at"]
-    subject = f"SysSentry report — {hostname} — {generated.date().isoformat()}"
+    prefix = _subject_urgency_prefix(report["urgency_counts"])
+    subject = f"{prefix}SysSentry report — {hostname} — {generated.date().isoformat()}"
     attachment_name = f"syssentry_{hostname}_{generated.strftime('%Y%m%d_%H%M')}.txt"
 
     score = report["score"]
@@ -2444,6 +2476,7 @@ def _send_report_email(user: str, password: str, to_addr: str, report: dict) -> 
         f"Health score: {score['score']}/100 ({score['status']})\n"
         f"Events last 24h: {_fmt_counts(report['counts_24h'])}\n"
         f"Events all time: {_fmt_counts(report['counts_all'])}\n"
+        f"Urgency: {_fmt_urgency_counts(report['urgency_counts'])}\n"
         f"\n"
         f"The full diagnostic is attached as {attachment_name}.\n"
     )
