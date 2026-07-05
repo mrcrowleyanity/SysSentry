@@ -65,6 +65,57 @@ const SeverityPill = ({ severity }) => {
   );
 };
 
+/* Action urgency on AI diagnosis / investigation results. Separate from
+   SeverityPill: severity keeps driving event-list filtering/coloring. */
+const URGENCY_META = {
+  act_now: {
+    label: "Take action now",
+    color: "#FF3B30",
+    bg: "rgba(255, 59, 48, 0.10)",
+    border: "rgba(255, 59, 48, 0.35)",
+  },
+  act_soon: {
+    label: "Address soon",
+    color: "#FF9F0A",
+    bg: "rgba(255, 159, 10, 0.10)",
+    border: "rgba(255, 159, 10, 0.35)",
+  },
+  monitor: {
+    label: "Keep an eye on it",
+    color: "#FFD60A",
+    bg: "rgba(255, 214, 10, 0.08)",
+    border: "rgba(255, 214, 10, 0.30)",
+  },
+  ignore: {
+    label: "Safe to ignore",
+    color: "#32D74B",
+    bg: "rgba(50, 215, 75, 0.08)",
+    border: "rgba(50, 215, 75, 0.30)",
+  },
+};
+
+const UrgencyBadge = ({ urgency, reason }) => {
+  const key = (urgency || "").toLowerCase();
+  const meta = URGENCY_META[key];
+  if (!meta) return null; // older records without urgency: render nothing
+  return (
+    <div data-testid="urgency-block">
+      <span
+        data-testid={`urgency-badge-${key}`}
+        className="inline-block px-2.5 py-1 text-[11px] font-bold tracking-[0.14em] font-mono border uppercase"
+        style={{ borderRadius: 2, color: meta.color, background: meta.bg, borderColor: meta.border }}
+      >
+        {meta.label}
+      </span>
+      {reason && (
+        <div className="text-[11px] mt-1" style={{ color: "var(--text-2)" }} data-testid="urgency-reason">
+          {reason}
+        </div>
+      )}
+    </div>
+  );
+};
+
 const Overline = ({ children, icon: Icon, action }) => (
   <div className="flex items-center justify-between mb-3">
     <div className="flex items-center gap-2 overline">
@@ -609,6 +660,7 @@ const EventDetail = ({ ev, close, onDiagnose, diagnosing, onInvestigate, investi
 
       {ev.diagnosis ? (
         <div className="space-y-4">
+          <UrgencyBadge urgency={ev.diagnosis.urgency} reason={ev.diagnosis.urgency_reason} />
           <div>
             <div className="overline mb-1">Plain English</div>
             <div className="text-sm">{ev.diagnosis.plain_english}</div>
@@ -753,6 +805,7 @@ const InvestigationSection = ({ inv }) => {
 
       {isDone && (
         <div className="space-y-4">
+          <UrgencyBadge urgency={inv.urgency} reason={inv.urgency_reason} />
           <div>
             <div className="overline mb-1 flex items-center gap-2">
               Root Cause

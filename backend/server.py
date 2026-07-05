@@ -55,11 +55,11 @@ DB_PATH = Path(os.environ.get("SYSSENTRY_DB_PATH") or (ROOT_DIR / "syssentry.db"
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS events (
-    id           TEXT PRIMARY KEY,
-    time_created TEXT,
-    computer     TEXT,
-    severity     TEXT,
-    data         TEXT NOT NULL
+    id              TEXT PRIMARY KEY,
+    time_created    TEXT,
+    computer        TEXT,
+    severity_bucket TEXT,
+    data            TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_events_time_created ON events(time_created);
 CREATE INDEX IF NOT EXISTS idx_events_computer     ON events(computer);
@@ -186,7 +186,7 @@ async def _latest_metrics() -> Optional[dict]:
 # --- events -----------------------------------------------------------------
 async def _events_insert_many(docs: List[dict]) -> None:
     await _db_exec_many(
-        "INSERT INTO events (id, time_created, computer, severity, data) VALUES (?, ?, ?, ?, ?)",
+        "INSERT INTO events (id, time_created, computer, severity_bucket, data) VALUES (?, ?, ?, ?, ?)",
         [
             (d["id"], d["time_created"], d.get("computer"), d["severity_bucket"], _dumps(d))
             for d in docs
@@ -477,6 +477,11 @@ class Diagnosis(BaseModel):
     plain_english: str
     likely_cause: str
     severity: str  # info/warning/critical
+    # Action urgency — separate from severity (which drives event-list
+    # filtering/coloring). Optional so records created before the field
+    # existed still load.
+    urgency: Optional[str] = None         # act_now|act_soon|monitor|ignore
+    urgency_reason: Optional[str] = None  # one short sentence
     recommended_actions: List[str]
     references: List[str] = Field(default_factory=list)
     model_used: str
@@ -558,6 +563,8 @@ class Investigation(BaseModel):
     root_cause: Optional[str] = None
     evidence: List[InvestigationEvidence] = Field(default_factory=list)
     confidence: Optional[str] = None     # high|medium|low
+    urgency: Optional[str] = None        # act_now|act_soon|monitor|ignore (optional: pre-existing records)
+    urgency_reason: Optional[str] = None # one short sentence
     affected_component: Optional[str] = None
     recommended_actions: List[str] = Field(default_factory=list)
     references: List[str] = Field(default_factory=list)
@@ -593,6 +600,29 @@ SEVERITY_MAP = {
 
 def _severity_bucket(level: str) -> str:
     return SEVERITY_MAP.get(level, "info")
+
+
+# Action urgency shown on diagnosis / investigation results. Deliberately a
+# NEW field: severity keeps driving event-list filtering/coloring unchanged.
+URGENCY_LEVELS = ("act_now", "act_soon", "monitor", "ignore")
+
+SEVERITY_TO_URGENCY = {
+    "critical": "act_now",
+    "error": "act_soon",
+    "warning": "monitor",
+    "info": "ignore",
+}
+
+
+def _resolve_urgency(raw_urgency, raw_reason, severity: str) -> tuple:
+    """Validate the model's urgency; fall back to a severity-derived value so
+    the field is never blank on a fresh diagnosis/investigation."""
+    urgency = str(raw_urgency or "").strip().lower()
+    if urgency in URGENCY_LEVELS:
+        reason = str(raw_reason or "").strip() or f"The AI rated this '{urgency.replace('_', ' ')}'."
+        return urgency, reason
+    fallback = SEVERITY_TO_URGENCY.get(str(severity or "").strip().lower(), "monitor")
+    return fallback, f"Derived from event severity '{severity}' (AI did not return an urgency)."
 
 
 def _default_model(provider: str) -> str:
@@ -842,11 +872,11 @@ async def system_score():
     # recent critical / error events in last 24h
     cutoff = _iso(_now() - timedelta(hours=24))
     crit = await _db_count(
-        "SELECT COUNT(*) FROM events WHERE severity = ? AND time_created >= ?",
+        "SELECT COUNT(*) FROM events WHERE severity_bucket = ? AND time_created >= ?",
         ("critical", cutoff),
     )
     err = await _db_count(
-        "SELECT COUNT(*) FROM events WHERE severity = ? AND time_created >= ?",
+        "SELECT COUNT(*) FROM events WHERE severity_bucket = ? AND time_created >= ?",
         ("error", cutoff),
     )
     if crit:
@@ -915,7 +945,7 @@ async def list_events(
     where: List[str] = []
     params: List = []
     if severity and severity != "all":
-        where.append("severity = ?")
+        where.append("severity_bucket = ?")
         params.append(severity)
     if log_name and log_name != "all":
         where.append("json_extract(data, '$.log_name') = ?")
@@ -967,6 +997,8 @@ async def diagnose_event(event_id: str, req: DiagnoseRequest):
         '"plain_english": string (2-3 sentences, plain English), '
         '"likely_cause": string (one paragraph), '
         '"severity": "info"|"warning"|"critical", '
+        '"urgency": "act_now"|"act_soon"|"monitor"|"ignore" (how urgently the user should act), '
+        '"urgency_reason": string (one short sentence explaining the urgency), '
         '"recommended_actions": [string, ...] (3-6 concrete steps), '
         '"references": [string, ...] (URLs or KB IDs, can be empty)'
         "}"
@@ -991,10 +1023,16 @@ async def diagnose_event(event_id: str, req: DiagnoseRequest):
         user_message=user_msg,
         session_id=f"diag-{event_id}",
     )
+    severity = parsed.get("severity", doc["severity_bucket"])
+    urgency, urgency_reason = _resolve_urgency(
+        parsed.get("urgency"), parsed.get("urgency_reason"), severity
+    )
     diagnosis = {
         "plain_english": parsed.get("plain_english", ""),
         "likely_cause": parsed.get("likely_cause", ""),
-        "severity": parsed.get("severity", doc["severity_bucket"]),
+        "severity": severity,
+        "urgency": urgency,
+        "urgency_reason": urgency_reason,
         "recommended_actions": parsed.get("recommended_actions", []) or [],
         "references": parsed.get("references", []) or [],
         "model_used": f"{provider}:{model}",
@@ -1604,6 +1642,8 @@ INVEST_SYNTH_SYSTEM_PROMPT = (
     '"root_cause": string (1-2 sentences, plain English), '
     '"evidence": [ {"check": string, "finding": string} ], '
     '"confidence": "high"|"medium"|"low", '
+    '"urgency": "act_now"|"act_soon"|"monitor"|"ignore" (how urgently the user should act), '
+    '"urgency_reason": string (one short sentence explaining the urgency), '
     '"affected_component": string, '
     '"recommended_actions": [string, ...]   (manual steps for the user; the agent does NOT execute), '
     '"references": [string, ...]'
@@ -1716,12 +1756,17 @@ async def _maybe_complete_investigation(job_id: str):
         )
         return
 
+    urgency, urgency_reason = _resolve_urgency(
+        synth.get("urgency"), synth.get("urgency_reason"), event.get("severity_bucket", "")
+    )
     update = {
         "status": "complete",
         "completed_at": _iso(_now()),
         "root_cause": synth.get("root_cause", ""),
         "evidence": synth.get("evidence", []) or [],
         "confidence": synth.get("confidence", "low"),
+        "urgency": urgency,
+        "urgency_reason": urgency_reason,
         "affected_component": synth.get("affected_component", ""),
         "recommended_actions": synth.get("recommended_actions", []) or [],
         "references": synth.get("references", []) or [],
@@ -1806,6 +1851,8 @@ async def investigate_event(event_id: str, req: InvestigateRequest):
         "root_cause": None,
         "evidence": [],
         "confidence": None,
+        "urgency": None,
+        "urgency_reason": None,
         "affected_component": None,
         "recommended_actions": [],
         "references": [],
@@ -2272,12 +2319,12 @@ SMTP_PORT = int(os.environ.get("SYSSENTRY_SMTP_PORT", "587"))
 
 
 async def _event_severity_counts(cutoff: Optional[str] = None) -> Dict[str, int]:
-    sql = "SELECT severity, COUNT(*) FROM events"
+    sql = "SELECT severity_bucket, COUNT(*) FROM events"
     params: tuple = ()
     if cutoff:
         sql += " WHERE time_created >= ?"
         params = (cutoff,)
-    sql += " GROUP BY severity"
+    sql += " GROUP BY severity_bucket"
     async with _dbc().execute(sql, params) as cur:
         rows = await cur.fetchall()
     return {r[0]: r[1] for r in rows}
