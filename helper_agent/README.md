@@ -30,7 +30,7 @@ Once you see `posted N new events`, refresh the dashboard. The **Helper Agent** 
 ## Configuration (env vars)
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `SYSSENTRY_URL` | `http://localhost:8001` | Backend URL of your SysSentry app |
+| `SYSSENTRY_URL` | `http://localhost:8000` | Backend URL of your SysSentry app |
 | `SYSSENTRY_LOGS` | `System,Application` | Comma-separated logs to read |
 | `SYSSENTRY_MIN_LEVEL` | `3` | Minimum severity to send (1=Critical, 2=Error, 3=Warning, 4=Info) |
 | `SYSSENTRY_HEARTBEAT_SEC` | `30` | Heartbeat interval |
