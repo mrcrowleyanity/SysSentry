@@ -12,7 +12,7 @@ if errorlevel 1 (
     pip install pywin32 psutil wmi requests || goto :err
 )
 
-if "%SYSSENTRY_URL%"=="" set SYSSENTRY_URL=http://localhost:8001
+if "%SYSSENTRY_URL%"=="" set SYSSENTRY_URL=http://localhost:8000
 
 echo.
 echo [SysSentry] Helper agent pointing at %SYSSENTRY_URL%

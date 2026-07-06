@@ -40,11 +40,11 @@ REM --- 1. Backend ------------------------------------------------------------
 echo.
 echo [1/4] Starting backend...
 start "SysSentry Backend" cmd /k "%~dp0start_backend.bat"
-echo       Waiting for backend on http://localhost:8001/api/ ...
+echo       Waiting for backend on http://localhost:8000/api/ ...
 set /a TRIES=0
 :wait_backend
 set /a TRIES+=1
-powershell -NoProfile -Command "try { (Invoke-WebRequest -UseBasicParsing http://127.0.0.1:8001/api/ -TimeoutSec 2).StatusCode } catch { 0 }" > "%TEMP%\_syssentry_status.txt" 2>nul
+powershell -NoProfile -Command "try { (Invoke-WebRequest -UseBasicParsing http://127.0.0.1:8000/api/ -TimeoutSec 2).StatusCode } catch { 0 }" > "%TEMP%\_syssentry_status.txt" 2>nul
 set /p BACKEND_STATUS=<"%TEMP%\_syssentry_status.txt"
 del "%TEMP%\_syssentry_status.txt" >nul 2>&1
 if "%BACKEND_STATUS%"=="200" (
@@ -97,7 +97,7 @@ echo.
 echo ============================================================
 echo  SysSentry AI is up.
 echo  - Dashboard:    http://localhost:3000
-echo  - API:          http://localhost:8001/api/
+echo  - API:          http://localhost:8000/api/
 echo.
 echo  Leave the three console windows open (minimize is fine).
 echo  Closing one stops that component.

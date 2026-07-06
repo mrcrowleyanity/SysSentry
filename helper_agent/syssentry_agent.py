@@ -68,7 +68,7 @@ except ImportError:
 # ---------------------------------------------------------------------------
 # Config
 # ---------------------------------------------------------------------------
-BACKEND_URL = os.environ.get("SYSSENTRY_URL", "http://localhost:8001").rstrip("/")
+BACKEND_URL = os.environ.get("SYSSENTRY_URL", "http://localhost:8000").rstrip("/")
 API = f"{BACKEND_URL}/api"
 HEARTBEAT_INTERVAL = int(os.environ.get("SYSSENTRY_HEARTBEAT_SEC", "30"))
 EVENT_POLL_INTERVAL = int(os.environ.get("SYSSENTRY_POLL_SEC", "30"))

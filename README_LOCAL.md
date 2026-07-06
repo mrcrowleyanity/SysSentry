@@ -90,7 +90,7 @@ Where to get keys:
 
 Also create `frontend\.env`:
 ```ini
-REACT_APP_BACKEND_URL=http://localhost:8001
+REACT_APP_BACKEND_URL=http://localhost:8000
 ```
 
 ---
@@ -135,7 +135,7 @@ The easiest way is the **one-click elevated launcher**.
 
 Just double-click the **SysSentry AI** shortcut on your desktop, click *Yes* on the UAC prompt, and wait ~60 seconds. The launcher will:
 
-1. Start the **backend** in its own console window and wait until `http://localhost:8001/api/` responds (the SQLite database file is created automatically on first start).
+1. Start the **backend** in its own console window and wait until `http://localhost:8000/api/` responds (the SQLite database file is created automatically on first start).
 2. Start the **frontend** in its own console window (compiles for 30–60s).
 3. Start the **helper agent** in its own console window (it gets full hardware read access because the whole stack is elevated).
 4. Open `http://localhost:3000` in your default browser automatically.
@@ -183,10 +183,10 @@ Use Windows Task Scheduler to run `start_all.bat` (also included) at logon. The 
 | Problem | Fix |
 | --- | --- |
 | Backend won't start / database error | Delete or move `backend\syssentry.db` only if you're OK losing local history; it's recreated on the next start. Check `SYSSENTRY_DB_PATH` if you overrode it. |
-| Frontend says "Helper Agent OFFLINE" | Make sure `SYSSENTRY_URL` env var in the helper-agent terminal matches your backend (`http://localhost:8001`). |
+| Frontend says "Helper Agent OFFLINE" | Make sure `SYSSENTRY_URL` env var in the helper-agent terminal matches your backend (`http://localhost:8000`). |
 | Claude returns "credit balance too low" | Top up at https://console.anthropic.com/settings/billing — or switch the dropdown to GPT-5.2. |
 | `ImportError: No module named 'win32evtlog'` | Run `pip install pywin32` in the helper_agent venv. |
-| Port 3000 or 8001 already in use | Edit the `.bat` files and change the port, or close whatever else is using it (`netstat -ano | findstr :3000`). |
+| Port 3000 or 8000 already in use | Edit the `.bat` files and change the port, or close whatever else is using it (`netstat -ano | findstr :3000`). |
 
 ---
 
@@ -199,7 +199,7 @@ Use Windows Task Scheduler to run `start_all.bat` (also included) at logon. The 
    Browser ──────► localhost:3000  (React dashboard)             │
                           │                                      │
                           ▼                                      │
-                   localhost:8001  (FastAPI backend)             │
+                   localhost:8000  (FastAPI backend)             │
                           │                                      │
               ┌───────────┼───────────┐                          │
               ▼           ▼           ▼                          │

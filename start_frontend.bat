@@ -17,8 +17,8 @@ if not exist "node_modules" (
 )
 
 if not exist ".env" (
-    echo REACT_APP_BACKEND_URL=http://localhost:8001> .env
-    echo [SysSentry] Created frontend\.env pointing at http://localhost:8001
+    echo REACT_APP_BACKEND_URL=http://localhost:8000> .env
+    echo [SysSentry] Created frontend\.env pointing at http://localhost:8000
 )
 
 echo.
