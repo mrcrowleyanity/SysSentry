@@ -12,12 +12,26 @@ Covers:
   * Tier 1 investigation agent-job dispatch still works
 """
 import os
+import sqlite3
 import time
 import uuid
 from datetime import datetime, timezone, timedelta
+from pathlib import Path
 
 import pytest
 import requests
+
+
+def _sqlite_connect():
+    """Open the backend's SQLite file directly (tests run on the same machine).
+
+    Honors SYSSENTRY_DB_PATH like the backend does; defaults to
+    backend/syssentry.db next to server.py.
+    """
+    db_path = os.environ.get("SYSSENTRY_DB_PATH") or str(
+        Path(__file__).resolve().parent.parent / "syssentry.db"
+    )
+    return sqlite3.connect(db_path)
 
 BASE_URL = os.environ.get("REACT_APP_BACKEND_URL", "").rstrip("/")
 if not BASE_URL:
@@ -344,21 +358,11 @@ class TestHardwareScan:
         assert "battery_health" in ids
 
     def test_scan_no_agent_returns_400(self, client):
-        # Drop the agent doc directly via Mongo — use a dedicated endpoint?
-        # Workaround: just heartbeat with no DEMO-PC then clear via direct mongo client.
-        # We don't have a DELETE endpoint, so use motor in test.
-        import motor.motor_asyncio
-        import asyncio
-
-        async def _clear():
-            mc = motor.motor_asyncio.AsyncIOMotorClient(
-                os.environ.get("MONGO_URL", "mongodb://localhost:27017")
-            )
-            db = mc[os.environ.get("DB_NAME", "test_database")]
-            await db.agent_state.delete_many({})
-            mc.close()
-
-        asyncio.run(_clear())
+        # Drop the agent row directly in SQLite — we don't have a DELETE endpoint.
+        con = _sqlite_connect()
+        con.execute("DELETE FROM agent_state")
+        con.commit()
+        con.close()
         r = client.post(f"{API}/hardware/scan", json={}, timeout=15)
         assert r.status_code == 400, f"got {r.status_code}: {r.text}"
         assert "helper agent" in r.text.lower()
@@ -399,18 +403,10 @@ FAKE_RESULTS_CLEAN = {
 def _clear_running_scans():
     """Cleanup helper: remove any stale running scans before agent-sim tests
     so /agent/jobs (limit=20) returns the freshly queued 6 checks."""
-    import motor.motor_asyncio
-    import asyncio
-
-    async def _go():
-        mc = motor.motor_asyncio.AsyncIOMotorClient(
-            os.environ.get("MONGO_URL", "mongodb://localhost:27017")
-        )
-        db = mc[os.environ.get("DB_NAME", "test_database")]
-        await db.hardware_scans.delete_many({"status": "running"})
-        mc.close()
-
-    asyncio.run(_go())
+    con = _sqlite_connect()
+    con.execute("DELETE FROM hardware_scans WHERE json_extract(data, '$.status') = 'running'")
+    con.commit()
+    con.close()
 
 
 class TestHardwareScanAgentSimulation:
@@ -519,3 +515,27 @@ class TestInvestigationAgentFlow:
             timeout=10,
         )
         assert r.status_code == 404
+
+
+# ---------------------------------------------------------------------------
+# Auto-report email
+# ---------------------------------------------------------------------------
+class TestReportEmail:
+    def test_report_email_configured_or_clear_error(self, client):
+        """Without the three SYSSENTRY_SMTP_*/REPORT_TO env vars the endpoint
+        must return a readable 400 naming the missing variables (never crash);
+        with them set it either sends (200) or surfaces a readable SMTP error
+        (502, e.g. bad app password)."""
+        r = client.post(f"{API}/report/email", timeout=90)
+        if r.status_code == 200:
+            d = r.json()
+            assert d["ok"] is True
+            assert d["sent_to"]
+            assert d["subject"].startswith("SysSentry report — ")
+        elif r.status_code == 400:
+            assert "Missing environment variable" in r.text
+            assert "SYSSENTRY_" in r.text
+        else:
+            assert r.status_code == 502, f"{r.status_code} {r.text}"
+            assert "SMTP" in r.text or "Gmail" in r.text
+

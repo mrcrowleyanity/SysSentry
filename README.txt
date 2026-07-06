@@ -7,24 +7,14 @@ Windows Event Logs and hardware health, and uses Claude (the
 Anthropic API) to translate errors into plain English and
 investigate root causes. Everything runs locally on your PC.
 
-You need THREE things before it will run. Do them in order.
+You need TWO things before it will run. Do them in order.
+
+(No database install is needed — SysSentry stores its data in
+a single file, backend\syssentry.db, created automatically on
+first launch. Nothing else is installed on your PC.)
 
 ------------------------------------------------------------
- STEP 1 — Install MongoDB Community (required)
-------------------------------------------------------------
-SysSentry stores its data in a local MongoDB instance. Without
-it, the launcher stops at step 1.
-
-  1. Download MongoDB Community Server:
-     https://www.mongodb.com/try/download/community
-  2. Run the installer. Accept the defaults.
-     IMPORTANT: keep the option to install it as a SERVICE
-     (this is the default) so it starts automatically.
-  3. Finish the install. You don't need MongoDB Compass
-     (the GUI) unless you want it.
-
-------------------------------------------------------------
- STEP 2 — Add your Anthropic API key (required)
+ STEP 1 — Add your Anthropic API key (required)
 ------------------------------------------------------------
 The AI features (error translation, investigation, optimize)
 call the Anthropic API. You need YOUR OWN key, and it must
@@ -44,7 +34,7 @@ have credit on it — usage bills to your Anthropic account.
   anywhere — anyone with it can spend your Anthropic credit.
 
 ------------------------------------------------------------
- STEP 3 — Create the shortcut and launch
+ STEP 2 — Create the shortcut and launch
 ------------------------------------------------------------
   1. In the SysSentry folder, double-click:  setup_shortcut.bat
      (run it ONCE — it creates a "SysSentry AI" shortcut on
@@ -74,12 +64,8 @@ have credit on it — usage bills to your Anthropic account.
   closing and re-launching the shortcut once usually clears
   it (the agent sometimes starts before the backend is ready).
 
-* If it says MongoDB isn't found: MongoDB didn't install as a
-  service. Re-run the MongoDB installer and make sure the
-  "install as a service" option is checked.
-
 * The AI features won't work until a valid, funded
-  ANTHROPIC_API_KEY is in backend\.env (Step 2). If you see
+  ANTHROPIC_API_KEY is in backend\.env (Step 1). If you see
   "insufficient credit" or "invalid API key" messages, that's
   the key — check it and your Anthropic billing.
 

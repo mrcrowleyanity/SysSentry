@@ -814,7 +814,7 @@ CHECK_DISPATCH: Dict[str, Callable[[Dict[str, Any]], Dict[str, Any]]] = {
     "storage_health": _check_storage_health,
     "nic_health": _check_nic_health,
     "battery_health": _check_battery_health,
-    # NOTE: related_events and event_frequency are server-side (Mongo reads),
+    # NOTE: related_events and event_frequency are server-side (database reads),
     # so they will never appear in the agent's job queue.
 }
 
