@@ -503,6 +503,8 @@ class EventOut(BaseModel):
     ingested_at: str
     diagnosis: Optional[Diagnosis] = None
     investigation: Optional[dict] = None
+    # Computed on read from BENIGN_EVENT_SIGNATURES — never stored (additive field).
+    benign: bool = False
 
 
 class DiagnoseRequest(BaseModel):
@@ -623,6 +625,59 @@ def _resolve_urgency(raw_urgency, raw_reason, severity: str) -> tuple:
         return urgency, reason
     fallback = SEVERITY_TO_URGENCY.get(str(severity or "").strip().lower(), "monitor")
     return fallback, f"Derived from event severity '{severity}' (AI did not return an urgency)."
+
+
+# ---------------------------------------------------------------------------
+# Benign-noise event signatures.
+#
+# Events matching one of these signatures are STILL collected and stored
+# exactly like every other event — nothing is dropped at ingestion and
+# nothing is deleted. They are only:
+#   * hidden from the default dashboard view (GET /api/events, unless
+#     include_benign=true), and
+#   * rolled up into a single summary line in the diagnostic report instead
+#     of being listed individually.
+#
+# Matching is (source fragment, event_id): the fragment is compared
+# case-insensitively as a substring of the event source, so both
+# "DistributedCOM" and "Microsoft-Windows-DistributedCOM" match the same
+# signature. The label is used in report summary lines.
+#
+# TO ADD MORE KNOWN NOISE: append ("source fragment", event_id, "label").
+# ---------------------------------------------------------------------------
+BENIGN_EVENT_SIGNATURES = [
+    # DCOM permission warnings — ubiquitous Windows noise, harmless.
+    ("distributedcom", 10016, "DCOM 10016"),
+    # Certificate AutoEnrollment failing on non-domain machines.
+    ("autoenrollment", 64, "AutoEnrollment 64"),
+    # Microsoft-Windows-WMI IntelMEProv provider-registration warning.
+    ("wmi", 63, "WMI 63"),
+]
+
+
+def _benign_label(source, event_id) -> Optional[str]:
+    """Return the signature label if (source, event_id) is known-benign."""
+    src = str(source or "").lower()
+    for fragment, eid, label in BENIGN_EVENT_SIGNATURES:
+        if eid == event_id and fragment in src:
+            return label
+    return None
+
+
+def _mark_benign(doc: dict) -> dict:
+    """Computed on READ only — stored event data is never altered."""
+    doc["benign"] = _benign_label(doc.get("source"), doc.get("event_id")) is not None
+    return doc
+
+
+def _benign_exclusion_sql(where: List[str], params: List) -> None:
+    """Append SQL that filters known-benign events out of an events query."""
+    for fragment, eid, _label in BENIGN_EVENT_SIGNATURES:
+        where.append(
+            "NOT (instr(lower(json_extract(data, '$.source')), ?) > 0 "
+            "AND json_extract(data, '$.event_id') = ?)"
+        )
+        params.extend([fragment, eid])
 
 
 def _default_model(provider: str) -> str:
@@ -941,9 +996,12 @@ async def list_events(
     log_name: Optional[str] = Query(None),
     search: Optional[str] = Query(None),
     limit: int = Query(50, le=500),
+    include_benign: bool = Query(False),
 ):
     where: List[str] = []
     params: List = []
+    if not include_benign:
+        _benign_exclusion_sql(where, params)
     if severity and severity != "all":
         where.append("severity_bucket = ?")
         params.append(severity)
@@ -968,7 +1026,7 @@ async def list_events(
         sql += " WHERE " + " AND ".join(where)
     sql += " ORDER BY time_created DESC LIMIT ?"
     params.append(limit)
-    return await _db_fetch_docs(sql, params)
+    return [_mark_benign(d) for d in await _db_fetch_docs(sql, params)]
 
 
 @api_router.get("/events/{event_id}", response_model=EventOut)
@@ -976,7 +1034,7 @@ async def get_event(event_id: str):
     doc = await _event_by_id(event_id)
     if not doc:
         raise HTTPException(status_code=404, detail="Event not found")
-    return doc
+    return _mark_benign(doc)
 
 
 @api_router.post("/events/{event_id}/diagnose", response_model=EventOut)
@@ -1040,7 +1098,7 @@ async def diagnose_event(event_id: str, req: DiagnoseRequest):
     }
     await _event_set_field(event_id, "diagnosis", diagnosis)
     doc["diagnosis"] = diagnosis
-    return doc
+    return _mark_benign(doc)
 
 
 # ---------------------------------------------------------------------------
@@ -2363,9 +2421,30 @@ async def _build_diagnostic_report() -> dict:
     score = await system_score()
     counts_24h = await _event_severity_counts(_iso(now - timedelta(hours=24)))
     counts_all = await _event_severity_counts()
+    # Real events only — benign noise is rolled up into one summary line
+    # (the events themselves stay in the database untouched).
+    where: List[str] = []
+    params: List = []
+    _benign_exclusion_sql(where, params)
     recent = await _db_fetch_docs(
-        "SELECT data FROM events ORDER BY time_created DESC LIMIT 50"
+        "SELECT data FROM events WHERE " + " AND ".join(where)
+        + " ORDER BY time_created DESC LIMIT 50",
+        params,
     )
+    benign_breakdown: List[tuple] = []  # [(label, count), ...] with count > 0
+    for fragment, eid, label in BENIGN_EVENT_SIGNATURES:
+        n = await _db_count(
+            "SELECT COUNT(*) FROM events "
+            "WHERE instr(lower(json_extract(data, '$.source')), ?) > 0 "
+            "AND json_extract(data, '$.event_id') = ?",
+            (fragment, eid),
+        )
+        if n:
+            benign_breakdown.append((label, n))
+    benign_total = sum(n for _, n in benign_breakdown)
+    benign_summary = f"Benign noise suppressed: {benign_total} events"
+    if benign_breakdown:
+        benign_summary += " (" + ", ".join(f"{label} ×{n}" for label, n in benign_breakdown) + ")"
     scan = await _hw_latest()
 
     # Urgency rollup across the diagnoses/investigations included in this
@@ -2436,7 +2515,8 @@ async def _build_diagnostic_report() -> dict:
         add("  no hardware scan run yet")
 
     add("")
-    add(f"RECENT EVENTS (newest first, up to 50 — showing {len(recent)})")
+    add(f"RECENT EVENTS (newest first, up to 50 — showing {len(recent)}, benign suppressed)")
+    add(f"  {benign_summary}")
     for e in recent:
         add(f"  [{e.get('severity_bucket', '?').upper():<8}] {e.get('time_created')}  "
             f"{e.get('log_name')}/{e.get('source')} (id {e.get('event_id')})")
@@ -2457,6 +2537,14 @@ async def _build_diagnostic_report() -> dict:
         "counts_all": counts_all,
         "urgency_counts": urgency_counts,
         "score": score,
+        # Structured pieces (reused by the PDF renderer):
+        "agent": agent,
+        "metrics": metrics,
+        "scan": scan,
+        "events_real": recent,
+        "benign_total": benign_total,
+        "benign_breakdown": benign_breakdown,
+        "benign_summary": benign_summary,
     }
 
 
@@ -2477,6 +2565,7 @@ def _send_report_email(user: str, password: str, to_addr: str, report: dict) -> 
         f"Events last 24h: {_fmt_counts(report['counts_24h'])}\n"
         f"Events all time: {_fmt_counts(report['counts_all'])}\n"
         f"Urgency: {_fmt_urgency_counts(report['urgency_counts'])}\n"
+        f"{report['benign_summary']}\n"
         f"\n"
         f"The full diagnostic is attached as {attachment_name}.\n"
     )
