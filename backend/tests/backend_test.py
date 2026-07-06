@@ -559,6 +559,20 @@ class TestBenignFilter:
 
 
 # ---------------------------------------------------------------------------
+# PDF report export
+# ---------------------------------------------------------------------------
+class TestReportPdf:
+    def test_pdf_endpoint_returns_valid_pdf(self, client):
+        client.post(f"{API}/seed/demo", timeout=30)
+        r = client.get(f"{API}/report/pdf", timeout=60)
+        assert r.status_code == 200, f"{r.status_code} {r.text[:200]}"
+        assert r.headers["content-type"] == "application/pdf"
+        assert r.content[:5] == b"%PDF-", "response is not a PDF"
+        assert "syssentry_" in r.headers.get("content-disposition", "")
+        assert len(r.content) > 1000
+
+
+# ---------------------------------------------------------------------------
 # Auto-report email
 # ---------------------------------------------------------------------------
 class TestReportEmail:
