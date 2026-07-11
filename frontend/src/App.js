@@ -464,6 +464,7 @@ const EventsView = ({ events, refresh, onDiagnose, diagnosing, onInvestigate, in
   const [logName, setLogName] = useState("all");
   const [search, setSearch] = useState("");
   const [selectedId, setSelectedId] = useState(null);
+  const [showBenign, setShowBenign] = useState(false);
 
   // If the parent passed in an initial severity (e.g. from clicking an Overview
   // tile), apply it once and tell the parent to clear it so subsequent visits
@@ -485,8 +486,11 @@ const EventsView = ({ events, refresh, onDiagnose, diagnosing, onInvestigate, in
     [events, selectedId],
   );
 
+  const benignCount = useMemo(() => events.filter((e) => e.benign).length, [events]);
+
   const filtered = useMemo(() => {
     return events.filter((e) => {
+      if (!showBenign && e.benign) return false;
       if (severity !== "all" && e.severity_bucket !== severity) return false;
       if (logName !== "all" && e.log_name !== logName) return false;
       if (search) {
@@ -500,7 +504,7 @@ const EventsView = ({ events, refresh, onDiagnose, diagnosing, onInvestigate, in
       }
       return true;
     });
-  }, [events, severity, logName, search]);
+  }, [events, severity, logName, search, showBenign]);
 
   const open = (ev) => setSelectedId(ev.id);
 
@@ -539,6 +543,19 @@ const EventsView = ({ events, refresh, onDiagnose, diagnosing, onInvestigate, in
             <option value="Application">Application</option>
             <option value="Security">Security</option>
           </select>
+          <label
+            className="flex items-center gap-1.5 text-xs cursor-pointer select-none"
+            style={{ color: "var(--text-1)" }}
+            title="Known-benign Windows noise (e.g. DCOM 10016) is collected but hidden by default."
+          >
+            <input
+              type="checkbox"
+              data-testid="events-show-benign-toggle"
+              checked={showBenign}
+              onChange={(e) => setShowBenign(e.target.checked)}
+            />
+            Show benign ({benignCount})
+          </label>
         </div>
 
         <div className="scroll overflow-auto" style={{ maxHeight: "62vh" }}>
@@ -553,7 +570,7 @@ const EventsView = ({ events, refresh, onDiagnose, diagnosing, onInvestigate, in
                 key={e.id}
                 data-testid={`event-row-${e.id}`}
                 onClick={() => open(e)}
-                className={`row-enter cursor-pointer p-3 border bg-sev-${e.severity_bucket} transition-all`}
+                className={`row-enter cursor-pointer p-3 border bg-sev-${e.severity_bucket} transition-all${e.benign ? " opacity-50" : ""}`}
                 style={{ borderRadius: 2 }}
               >
                 <div className="flex items-center justify-between gap-3">
@@ -564,6 +581,15 @@ const EventsView = ({ events, refresh, onDiagnose, diagnosing, onInvestigate, in
                     </span>
                     <span className="kbd">{e.log_name}</span>
                     <span className="kbd">EID {e.event_id}</span>
+                    {e.benign && (
+                      <span
+                        className="px-1.5 text-[9px] font-mono uppercase tracking-[0.14em] border"
+                        style={{ borderRadius: 2, color: "var(--text-2)", borderColor: "var(--text-2)" }}
+                        data-testid="benign-tag"
+                      >
+                        benign
+                      </span>
+                    )}
                   </div>
                   <div className="flex items-center gap-2">
                     {e.diagnosis && <span className="overline sev-success">AI ✓</span>}
@@ -1482,7 +1508,9 @@ function App() {
         api.get("/agent/status"),
         api.get("/system/metrics"),
         api.get("/system/score"),
-        api.get("/events", { params: { limit: 200 } }),
+        // Fetch everything (benign included) — EventsView hides benign rows
+        // client-side by default so it can show the "Show benign (N)" count.
+        api.get("/events", { params: { limit: 200, include_benign: true } }),
       ]);
       setAgent(a.data);
       setMetrics(m.data || null);

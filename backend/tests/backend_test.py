@@ -146,10 +146,16 @@ class TestSeedAndAgent:
 # ---------------------------------------------------------------------------
 class TestEvents:
     def test_events_list(self, client):
+        # Default view hides known-benign noise (seed includes DCOM 10016),
+        # so 7 of the 8 seeded events show; include_benign=true shows all 8.
         r = client.get(f"{API}/events", params={"limit": 100}, timeout=10)
         assert r.status_code == 200
         assert isinstance(r.json(), list)
-        assert len(r.json()) >= 8
+        assert len(r.json()) >= 7
+        r2 = client.get(
+            f"{API}/events", params={"limit": 100, "include_benign": "true"}, timeout=10
+        )
+        assert len(r2.json()) >= 8
 
     def test_events_filter_severity(self, client):
         r = client.get(f"{API}/events", params={"severity": "critical"}, timeout=10)
@@ -515,6 +521,55 @@ class TestInvestigationAgentFlow:
             timeout=10,
         )
         assert r.status_code == 404
+
+
+# ---------------------------------------------------------------------------
+# Benign-noise filtering
+# ---------------------------------------------------------------------------
+class TestBenignFilter:
+    def test_default_hides_benign_include_benign_shows_flagged(self, client):
+        client.post(f"{API}/seed/demo", timeout=30)
+        # Default view: DCOM 10016 (seeded demo noise) must be hidden.
+        d = client.get(f"{API}/events", params={"limit": 200}, timeout=10).json()
+        assert d, "no events after seed"
+        assert all(e["benign"] is False for e in d)
+        assert not any(
+            e["event_id"] == 10016 and "distributedcom" in e["source"].lower() for e in d
+        )
+        # include_benign=true: DCOM appears and is flagged benign.
+        d2 = client.get(
+            f"{API}/events", params={"limit": 200, "include_benign": "true"}, timeout=10
+        ).json()
+        benign = [e for e in d2 if e["benign"]]
+        assert any(e["event_id"] == 10016 for e in benign)
+        assert len(d2) > len(d)
+        # Non-benign events are identical in both views (nothing dropped).
+        real_ids = {e["id"] for e in d}
+        assert real_ids <= {e["id"] for e in d2}
+
+    def test_benign_event_still_stored_and_fetchable(self, client):
+        client.post(f"{API}/seed/demo", timeout=30)
+        d2 = client.get(
+            f"{API}/events", params={"limit": 200, "include_benign": "true"}, timeout=10
+        ).json()
+        dcom = next(e for e in d2 if e["event_id"] == 10016)
+        r = client.get(f"{API}/events/{dcom['id']}", timeout=10)
+        assert r.status_code == 200
+        assert r.json()["benign"] is True
+
+
+# ---------------------------------------------------------------------------
+# PDF report export
+# ---------------------------------------------------------------------------
+class TestReportPdf:
+    def test_pdf_endpoint_returns_valid_pdf(self, client):
+        client.post(f"{API}/seed/demo", timeout=30)
+        r = client.get(f"{API}/report/pdf", timeout=60)
+        assert r.status_code == 200, f"{r.status_code} {r.text[:200]}"
+        assert r.headers["content-type"] == "application/pdf"
+        assert r.content[:5] == b"%PDF-", "response is not a PDF"
+        assert "syssentry_" in r.headers.get("content-disposition", "")
+        assert len(r.content) > 1000
 
 
 # ---------------------------------------------------------------------------

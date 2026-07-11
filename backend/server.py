@@ -35,7 +35,7 @@ from typing import Dict, List, Optional
 import aiosqlite
 from dotenv import load_dotenv
 from fastapi import APIRouter, FastAPI, HTTPException, Query
-from fastapi.responses import FileResponse, PlainTextResponse
+from fastapi.responses import FileResponse, PlainTextResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.middleware.cors import CORSMiddleware
 
@@ -503,6 +503,8 @@ class EventOut(BaseModel):
     ingested_at: str
     diagnosis: Optional[Diagnosis] = None
     investigation: Optional[dict] = None
+    # Computed on read from BENIGN_EVENT_SIGNATURES — never stored (additive field).
+    benign: bool = False
 
 
 class DiagnoseRequest(BaseModel):
@@ -623,6 +625,61 @@ def _resolve_urgency(raw_urgency, raw_reason, severity: str) -> tuple:
         return urgency, reason
     fallback = SEVERITY_TO_URGENCY.get(str(severity or "").strip().lower(), "monitor")
     return fallback, f"Derived from event severity '{severity}' (AI did not return an urgency)."
+
+
+# ---------------------------------------------------------------------------
+# Benign-noise event signatures.
+#
+# Events matching one of these signatures are STILL collected and stored
+# exactly like every other event — nothing is dropped at ingestion and
+# nothing is deleted. They are only:
+#   * hidden from the default dashboard view (GET /api/events, unless
+#     include_benign=true), and
+#   * rolled up into a single summary line in the diagnostic report instead
+#     of being listed individually.
+#
+# Matching is (source fragment, event_id): the fragment is compared
+# case-insensitively as a substring of the event source, so both
+# "DistributedCOM" and "Microsoft-Windows-DistributedCOM" match the same
+# signature. The label is used in report summary lines.
+#
+# TO ADD MORE KNOWN NOISE: append ("source fragment", event_id, "label").
+# ---------------------------------------------------------------------------
+BENIGN_EVENT_SIGNATURES = [
+    # DCOM permission warnings — ubiquitous Windows noise, harmless.
+    ("distributedcom", 10016, "DCOM 10016"),
+    # Certificate AutoEnrollment failing on non-domain machines.
+    ("autoenrollment", 64, "AutoEnrollment 64"),
+    # Microsoft-Windows-WMI IntelMEProv provider-registration warning.
+    # (Full provider prefix so unrelated sources merely containing "wmi"
+    # with event id 63 don't get swept up.)
+    ("microsoft-windows-wmi", 63, "WMI 63"),
+]
+
+
+def _benign_label(source, event_id) -> Optional[str]:
+    """Return the signature label if (source, event_id) is known-benign."""
+    src = str(source or "").lower()
+    for fragment, eid, label in BENIGN_EVENT_SIGNATURES:
+        if eid == event_id and fragment in src:
+            return label
+    return None
+
+
+def _mark_benign(doc: dict) -> dict:
+    """Computed on READ only — stored event data is never altered."""
+    doc["benign"] = _benign_label(doc.get("source"), doc.get("event_id")) is not None
+    return doc
+
+
+def _benign_exclusion_sql(where: List[str], params: List) -> None:
+    """Append SQL that filters known-benign events out of an events query."""
+    for fragment, eid, _label in BENIGN_EVENT_SIGNATURES:
+        where.append(
+            "NOT (instr(lower(json_extract(data, '$.source')), ?) > 0 "
+            "AND json_extract(data, '$.event_id') = ?)"
+        )
+        params.extend([fragment, eid])
 
 
 def _default_model(provider: str) -> str:
@@ -941,9 +998,12 @@ async def list_events(
     log_name: Optional[str] = Query(None),
     search: Optional[str] = Query(None),
     limit: int = Query(50, le=500),
+    include_benign: bool = Query(False),
 ):
     where: List[str] = []
     params: List = []
+    if not include_benign:
+        _benign_exclusion_sql(where, params)
     if severity and severity != "all":
         where.append("severity_bucket = ?")
         params.append(severity)
@@ -968,7 +1028,7 @@ async def list_events(
         sql += " WHERE " + " AND ".join(where)
     sql += " ORDER BY time_created DESC LIMIT ?"
     params.append(limit)
-    return await _db_fetch_docs(sql, params)
+    return [_mark_benign(d) for d in await _db_fetch_docs(sql, params)]
 
 
 @api_router.get("/events/{event_id}", response_model=EventOut)
@@ -976,7 +1036,7 @@ async def get_event(event_id: str):
     doc = await _event_by_id(event_id)
     if not doc:
         raise HTTPException(status_code=404, detail="Event not found")
-    return doc
+    return _mark_benign(doc)
 
 
 @api_router.post("/events/{event_id}/diagnose", response_model=EventOut)
@@ -1040,7 +1100,7 @@ async def diagnose_event(event_id: str, req: DiagnoseRequest):
     }
     await _event_set_field(event_id, "diagnosis", diagnosis)
     doc["diagnosis"] = diagnosis
-    return doc
+    return _mark_benign(doc)
 
 
 # ---------------------------------------------------------------------------
@@ -2363,9 +2423,32 @@ async def _build_diagnostic_report() -> dict:
     score = await system_score()
     counts_24h = await _event_severity_counts(_iso(now - timedelta(hours=24)))
     counts_all = await _event_severity_counts()
+    # Real events only — benign noise is rolled up into one summary line
+    # (the events themselves stay in the database untouched).
+    where: List[str] = []
+    params: List = []
+    _benign_exclusion_sql(where, params)
     recent = await _db_fetch_docs(
-        "SELECT data FROM events ORDER BY time_created DESC LIMIT 50"
+        "SELECT data FROM events WHERE " + " AND ".join(where)
+        + " ORDER BY time_created DESC LIMIT 50",
+        params,
     )
+    benign_breakdown: List[tuple] = []  # [(label, count), ...] with count > 0
+    for fragment, eid, label in BENIGN_EVENT_SIGNATURES:
+        n = await _db_count(
+            "SELECT COUNT(*) FROM events "
+            "WHERE instr(lower(json_extract(data, '$.source')), ?) > 0 "
+            "AND json_extract(data, '$.event_id') = ?",
+            (fragment, eid),
+        )
+        if n:
+            benign_breakdown.append((label, n))
+    benign_total = sum(n for _, n in benign_breakdown)
+    benign_summary = (
+        f"Benign noise suppressed: {benign_total} event{'s' if benign_total != 1 else ''}"
+    )
+    if benign_breakdown:
+        benign_summary += " (" + ", ".join(f"{label} ×{n}" for label, n in benign_breakdown) + ")"
     scan = await _hw_latest()
 
     # Urgency rollup across the diagnoses/investigations included in this
@@ -2436,7 +2519,8 @@ async def _build_diagnostic_report() -> dict:
         add("  no hardware scan run yet")
 
     add("")
-    add(f"RECENT EVENTS (newest first, up to 50 — showing {len(recent)})")
+    add(f"RECENT EVENTS (newest first, up to 50 — showing {len(recent)}, benign suppressed)")
+    add(f"  {benign_summary}")
     for e in recent:
         add(f"  [{e.get('severity_bucket', '?').upper():<8}] {e.get('time_created')}  "
             f"{e.get('log_name')}/{e.get('source')} (id {e.get('event_id')})")
@@ -2457,16 +2541,240 @@ async def _build_diagnostic_report() -> dict:
         "counts_all": counts_all,
         "urgency_counts": urgency_counts,
         "score": score,
+        # Structured pieces (reused by the PDF renderer):
+        "agent": agent,
+        "metrics": metrics,
+        "scan": scan,
+        "events_real": recent,
+        "benign_total": benign_total,
+        "benign_breakdown": benign_breakdown,
+        "benign_summary": benign_summary,
     }
 
 
-def _send_report_email(user: str, password: str, to_addr: str, report: dict) -> str:
+# ---------------------------------------------------------------------------
+# PDF rendering of the diagnostic report (pure-Python reportlab — installs
+# cleanly on Windows, no system dependencies). Reuses the structured pieces
+# returned by _build_diagnostic_report, so txt/PDF/email always agree.
+# ---------------------------------------------------------------------------
+_PDF_STATUS_COLORS = {
+    "excellent": "#1f9d55",
+    "good": "#1f9d55",
+    "attention": "#d97706",
+    "critical": "#dc2626",
+}
+_PDF_SEV_COLORS = {
+    "critical": "#dc2626",
+    "error": "#ea580c",
+    "warning": "#d97706",
+    "info": "#2563eb",
+}
+
+
+def _pdf_escape(text) -> str:
+    """Escape text for reportlab Paragraph markup."""
+    return (
+        str(text if text is not None else "")
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+    )
+
+
+def _build_pdf_report(report: dict) -> bytes:
+    """Render the diagnostic report as a clean, client-ready PDF. Blocking —
+    run via asyncio.to_thread."""
+    import io
+
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+    from reportlab.lib.units import mm
+    from reportlab.platypus import (
+        HRFlowable,
+        Paragraph,
+        SimpleDocTemplate,
+        Spacer,
+        Table,
+        TableStyle,
+    )
+
+    hostname = report["hostname"]
+    generated: datetime = report["generated_at"]
+    score = report["score"]
+    metrics = report.get("metrics") or {}
+    urgency = report["urgency_counts"]
+
+    ss = getSampleStyleSheet()
+    h1 = ParagraphStyle("h1", parent=ss["Title"], fontSize=20, spaceAfter=2, alignment=0)
+    sub = ParagraphStyle("sub", parent=ss["Normal"], fontSize=9, textColor=colors.HexColor("#6b7280"))
+    section = ParagraphStyle("section", parent=ss["Heading2"], fontSize=12, spaceBefore=12, spaceAfter=4)
+    body = ParagraphStyle("body", parent=ss["Normal"], fontSize=9, leading=12)
+    small = ParagraphStyle("small", parent=ss["Normal"], fontSize=8, leading=10, textColor=colors.HexColor("#374151"))
+    note = ParagraphStyle("note", parent=ss["Normal"], fontSize=8, textColor=colors.HexColor("#6b7280"), spaceBefore=2)
+
+    story = []
+
+    # --- Header ---------------------------------------------------------
+    story.append(Paragraph("SysSentry AI — Diagnostic Report", h1))
+    story.append(Paragraph(
+        f"Host: <b>{_pdf_escape(hostname)}</b> &nbsp;·&nbsp; Generated: {_pdf_escape(_iso(generated))}",
+        sub,
+    ))
+    story.append(Spacer(1, 4))
+    story.append(HRFlowable(width="100%", thickness=1, color=colors.HexColor("#d1d5db")))
+
+    # --- Health score (prominent) ----------------------------------------
+    status_color = _PDF_STATUS_COLORS.get(score.get("status", ""), "#374151")
+    score_style = ParagraphStyle("score", parent=body, fontSize=26, leading=32, spaceAfter=4)
+    story.append(Spacer(1, 8))
+    story.append(Paragraph(
+        f'<font color="{status_color}"><b>{score["score"]}/100</b></font> '
+        f'<font size="12" color="{status_color}">{_pdf_escape(score.get("status", "").upper())}</font>',
+        score_style,
+    ))
+    for f in score.get("factors", []):
+        story.append(Paragraph(
+            f"• {_pdf_escape(f.get('name'))}: {_pdf_escape(f.get('value'))} ({f.get('delta', 0):+d})",
+            small,
+        ))
+
+    # --- Urgency summary --------------------------------------------------
+    story.append(Paragraph("Action urgency", section))
+    urg_table = Table(
+        [[
+            Paragraph(f'<font color="#dc2626"><b>{urgency.get("act_now", 0)}</b></font><br/>Action now', body),
+            Paragraph(f'<font color="#ea580c"><b>{urgency.get("act_soon", 0)}</b></font><br/>Address soon', body),
+            Paragraph(f'<font color="#d97706"><b>{urgency.get("monitor", 0)}</b></font><br/>Monitor', body),
+            Paragraph(f'<font color="#1f9d55"><b>{urgency.get("ignore", 0)}</b></font><br/>Safe to ignore', body),
+        ]],
+        colWidths=[42 * mm] * 4,
+    )
+    urg_table.setStyle(TableStyle([
+        ("BOX", (0, 0), (-1, -1), 0.5, colors.HexColor("#d1d5db")),
+        ("INNERGRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#e5e7eb")),
+        ("TOPPADDING", (0, 0), (-1, -1), 6),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+    ]))
+    story.append(urg_table)
+
+    # --- System metrics snapshot -----------------------------------------
+    story.append(Paragraph("System metrics (latest snapshot)", section))
+    if metrics:
+        cpu = metrics.get("cpu") or {}
+        mem = metrics.get("memory") or {}
+        gpu = metrics.get("gpu") or {}
+        rows = [
+            ["CPU", f"{cpu.get('name') or '—'} — {cpu.get('usage_percent')}% used"],
+            ["Memory", f"{mem.get('used_percent')}% of {mem.get('total_gb')} GB used"],
+        ]
+        for d in metrics.get("disks", []) or []:
+            rows.append([f"Disk {d.get('mount')}", f"{d.get('used_percent')}% used ({d.get('free_gb')} GB free)"])
+        if gpu:
+            rows.append(["GPU", f"{gpu.get('name') or '—'} — {gpu.get('temp_c')}°C, {gpu.get('usage_percent')}% used"])
+        rows.append(["OS", f"{metrics.get('os_version') or '—'}"])
+        rows.append(["Captured", f"{metrics.get('captured_at') or '—'}"])
+        mt = Table(
+            [[Paragraph(f"<b>{_pdf_escape(k)}</b>", small), Paragraph(_pdf_escape(v), small)] for k, v in rows],
+            colWidths=[30 * mm, 138 * mm],
+        )
+        mt.setStyle(TableStyle([
+            ("ROWBACKGROUNDS", (0, 0), (-1, -1), [colors.white, colors.HexColor("#f3f4f6")]),
+            ("TOPPADDING", (0, 0), (-1, -1), 3),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+        ]))
+        story.append(mt)
+    else:
+        story.append(Paragraph("No metrics captured yet.", small))
+
+    # --- Recent real events (benign suppressed) ---------------------------
+    events = report.get("events_real") or []
+    story.append(Paragraph(f"Recent events — real only, newest first (showing {len(events)})", section))
+    story.append(Paragraph(_pdf_escape(report.get("benign_summary", "")), note))
+    if events:
+        header = [
+            Paragraph("<b>Time</b>", small),
+            Paragraph("<b>Severity</b>", small),
+            Paragraph("<b>Source</b>", small),
+            Paragraph("<b>ID</b>", small),
+            Paragraph("<b>Message</b>", small),
+        ]
+        data = [header]
+        for e in events:
+            sev = (e.get("severity_bucket") or "info").lower()
+            sev_color = _PDF_SEV_COLORS.get(sev, "#374151")
+            data.append([
+                Paragraph(_pdf_escape((e.get("time_created") or "")[:16].replace("T", " ")), small),
+                Paragraph(f'<font color="{sev_color}"><b>{_pdf_escape(sev.upper())}</b></font>', small),
+                Paragraph(_pdf_escape(e.get("source")), small),
+                Paragraph(_pdf_escape(e.get("event_id")), small),
+                Paragraph(_pdf_escape((e.get("message") or "").strip()[:220]), small),
+            ])
+        et = Table(data, colWidths=[24 * mm, 22 * mm, 34 * mm, 11 * mm, 80 * mm], repeatRows=1)
+        et.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#e5e7eb")),
+            ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#f9fafb")]),
+            ("INNERGRID", (0, 0), (-1, -1), 0.25, colors.HexColor("#e5e7eb")),
+            ("BOX", (0, 0), (-1, -1), 0.5, colors.HexColor("#d1d5db")),
+            ("VALIGN", (0, 0), (-1, -1), "TOP"),
+            ("TOPPADDING", (0, 0), (-1, -1), 3),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+        ]))
+        story.append(et)
+    else:
+        story.append(Paragraph("No non-benign events recorded.", small))
+
+    # --- Footer -----------------------------------------------------------
+    story.append(Spacer(1, 10))
+    story.append(HRFlowable(width="100%", thickness=0.5, color=colors.HexColor("#d1d5db")))
+    story.append(Paragraph(
+        "Generated locally by SysSentry AI. Event data is read directly from this machine's "
+        "Windows Event Log; nothing leaves the machine except this report.",
+        note,
+    ))
+
+    buf = io.BytesIO()
+    doc = SimpleDocTemplate(
+        buf,
+        pagesize=A4,
+        title=f"SysSentry report — {hostname}",
+        author="SysSentry AI",
+        leftMargin=16 * mm,
+        rightMargin=16 * mm,
+        topMargin=14 * mm,
+        bottomMargin=14 * mm,
+    )
+    doc.build(story)
+    return buf.getvalue()
+
+
+@api_router.get("/report/pdf")
+async def download_report_pdf():
+    """Download the current diagnostic report as a PDF."""
+    report = await _build_diagnostic_report()
+    try:
+        pdf = await asyncio.to_thread(_build_pdf_report, report)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"PDF generation failed: {str(e)[:300]}") from e
+    fname = f"syssentry_{report['hostname']}_{report['generated_at'].strftime('%Y%m%d_%H%M')}.pdf"
+    return Response(
+        content=pdf,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+    )
+
+
+def _send_report_email(
+    user: str, password: str, to_addr: str, report: dict, pdf: Optional[bytes] = None
+) -> str:
     """Blocking SMTP send (run via asyncio.to_thread). Returns the subject."""
     hostname = report["hostname"]
     generated: datetime = report["generated_at"]
     prefix = _subject_urgency_prefix(report["urgency_counts"])
     subject = f"{prefix}SysSentry report — {hostname} — {generated.date().isoformat()}"
-    attachment_name = f"syssentry_{hostname}_{generated.strftime('%Y%m%d_%H%M')}.txt"
+    stem = f"syssentry_{hostname}_{generated.strftime('%Y%m%d_%H%M')}"
+    attachment_name = f"{stem}.txt"
+    pdf_name = f"{stem}.pdf"
 
     score = report["score"]
     body = (
@@ -2477,8 +2785,13 @@ def _send_report_email(user: str, password: str, to_addr: str, report: dict) -> 
         f"Events last 24h: {_fmt_counts(report['counts_24h'])}\n"
         f"Events all time: {_fmt_counts(report['counts_all'])}\n"
         f"Urgency: {_fmt_urgency_counts(report['urgency_counts'])}\n"
+        f"{report['benign_summary']}\n"
         f"\n"
-        f"The full diagnostic is attached as {attachment_name}.\n"
+        + (
+            f"The full diagnostic is attached as {pdf_name} (PDF) and {attachment_name} (plain text).\n"
+            if pdf
+            else f"The full diagnostic is attached as {attachment_name}.\n"
+        )
     )
 
     msg = EmailMessage()
@@ -2491,6 +2804,13 @@ def _send_report_email(user: str, password: str, to_addr: str, report: dict) -> 
         subtype="plain",
         filename=attachment_name,
     )
+    if pdf:
+        msg.add_attachment(
+            pdf,
+            maintype="application",
+            subtype="pdf",
+            filename=pdf_name,
+        )
 
     with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=30) as smtp:
         smtp.starttls(context=ssl.create_default_context())
@@ -2526,9 +2846,17 @@ async def email_report():
 
     report = await _build_diagnostic_report()
 
+    # Attach the PDF alongside the .txt. If PDF rendering ever fails, the
+    # email still goes out with the plain-text diagnostic.
+    pdf: Optional[bytes] = None
+    try:
+        pdf = await asyncio.to_thread(_build_pdf_report, report)
+    except Exception as e:
+        logger.warning("PDF generation failed; sending text-only report: %s", str(e)[:200])
+
     # NOTE: never log or echo the app password anywhere below.
     try:
-        subject = await asyncio.to_thread(_send_report_email, user, password, to_addr, report)
+        subject = await asyncio.to_thread(_send_report_email, user, password, to_addr, report, pdf)
     except smtplib.SMTPAuthenticationError as e:
         detail = e.smtp_error.decode("utf-8", "replace") if isinstance(e.smtp_error, bytes) else str(e.smtp_error)
         raise HTTPException(
@@ -2546,7 +2874,7 @@ async def email_report():
         ) from e
 
     logger.info("Report emailed to %s (subject: %s)", to_addr, subject)
-    return {"ok": True, "sent_to": to_addr, "subject": subject}
+    return {"ok": True, "sent_to": to_addr, "subject": subject, "pdf_attached": pdf is not None}
 
 
 # ---------------------------------------------------------------------------
