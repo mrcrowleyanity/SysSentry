@@ -651,7 +651,9 @@ BENIGN_EVENT_SIGNATURES = [
     # Certificate AutoEnrollment failing on non-domain machines.
     ("autoenrollment", 64, "AutoEnrollment 64"),
     # Microsoft-Windows-WMI IntelMEProv provider-registration warning.
-    ("wmi", 63, "WMI 63"),
+    # (Full provider prefix so unrelated sources merely containing "wmi"
+    # with event id 63 don't get swept up.)
+    ("microsoft-windows-wmi", 63, "WMI 63"),
 ]
 
 
@@ -2442,7 +2444,9 @@ async def _build_diagnostic_report() -> dict:
         if n:
             benign_breakdown.append((label, n))
     benign_total = sum(n for _, n in benign_breakdown)
-    benign_summary = f"Benign noise suppressed: {benign_total} events"
+    benign_summary = (
+        f"Benign noise suppressed: {benign_total} event{'s' if benign_total != 1 else ''}"
+    )
     if benign_breakdown:
         benign_summary += " (" + ", ".join(f"{label} ×{n}" for label, n in benign_breakdown) + ")"
     scan = await _hw_latest()
