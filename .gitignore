@@ -94,3 +94,6 @@ credentials.json
 backend/syssentry.db
 backend/syssentry.db-wal
 backend/syssentry.db-shm
+
+# Local patch artifacts - never commit
+*.patch

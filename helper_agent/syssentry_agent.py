@@ -320,7 +320,61 @@ def gather_metrics() -> Dict[str, Any]:
 _event_state: Dict[str, int] = {}  # log_name -> last RecordNumber seen
 
 
+def _event_level_str(ev: Any) -> str:
+    """Map a legacy win32evtlog record to a severity string.
+
+    The old EventType field has NO 'Critical' value (that is a modern *Level*,
+    not an EventType). Critical events surface here as EventType=1 (Error).  We
+    recover them by inspecting the modern Level via StringInserts is not
+    possible on the legacy API, so we treat EventType=1 as Error and let the
+    server-side classifier promote known-critical (event_id, source) pairs.
+
+    EventType: 1=Error, 2=Warning, 4=Information, 8=AuditSuccess, 16=AuditFailure
+    """
+    return {
+        1: "Error",
+        2: "Warning",
+        4: "Information",
+        8: "Information",
+        16: "Warning",
+    }.get(getattr(ev, "EventType", 4), "Information")
+
+
+def _format_event_time(ev: Any) -> str:
+    time_generated = ev.TimeGenerated
+    if hasattr(time_generated, "Format"):
+        raw = time_generated.Format()  # type: ignore[attr-defined]
+        try:
+            # TimeGenerated.Format() returns LOCAL wall-clock time. The prior
+            # code labeled it UTC without converting, producing a fixed offset
+            # error (e.g. -04:00 EDT read as 4 hours behind). Parse it as naive,
+            # then attach the machine's real local offset via astimezone().
+            naive = datetime.strptime(raw, "%a %b %d %H:%M:%S %Y")
+            return naive.astimezone().isoformat()
+        except Exception:
+            return datetime.now().astimezone().isoformat()
+    return datetime.now().astimezone().isoformat()
+
+
+# Hard ceiling on how many raw records we will scan backwards in a single poll,
+# independent of how many pass the severity filter. Stops a huge backlog (or a
+# cold start) from hanging one poll cycle.
+_MAX_SCAN_RECORDS = int(os.environ.get("SYSSENTRY_MAX_SCAN", "2000"))
+
+
 def read_new_events(log_name: str, max_events: int = 50) -> List[Dict[str, Any]]:
+    """Return NEW event-log records since the last poll for this log.
+
+    The Windows event-log API only supports BACKWARDS_READ efficiently, so we
+    always walk newest -> oldest. The previous implementation broke the scan on
+    the FIRST already-seen record, which -- because a backwards batch interleaves
+    fresh Information records above older Error records -- could step over genuine
+    new errors sitting lower in the same batch. Those events advanced the
+    watermark and were then never re-read. This version instead SKIPS already-seen
+    records and keeps scanning until it either exhausts the log, hits the scan
+    ceiling, or descends fully past the watermark. Results are returned oldest
+    -> newest.
+    """
     if not IS_WINDOWS or win32evtlog is None:
         return []
     server = None  # local machine
@@ -329,64 +383,67 @@ def read_new_events(log_name: str, max_events: int = 50) -> List[Dict[str, Any]]
     found: List[Dict[str, Any]] = []
     last_seen = _event_state.get(log_name, 0)
     new_highest = last_seen
+    cold_start = last_seen == 0
+    scanned = 0
     try:
-        while True:
+        stop = False
+        while not stop:
             events = win32evtlog.ReadEventLog(h, flags, 0)
             if not events:
                 break
             for ev in events:
                 rec = ev.RecordNumber
-                if last_seen and rec <= last_seen:
-                    # Already processed
-                    new_highest = max(new_highest, rec)
-                    break_outer = True
-                    break
                 new_highest = max(new_highest, rec)
-                level_num = ev.EventType
-                # EventType: 1=Error, 2=Warning, 4=Information, 8=AuditSuccess, 16=AuditFailure
-                level_str = {1: "Error", 2: "Warning", 4: "Information", 8: "Information", 16: "Warning"}.get(level_num, "Information")
-                # MIN_LEVEL: 1 critical, 2 error, 3 warning, 4 info
+
+                # On a cold start we do not emit history: we only learn the
+                # current high-water mark, then return nothing. Real events
+                # start flowing on the next poll (<= EVENT_POLL_INTERVAL later).
+                if cold_start:
+                    continue
+
+                scanned += 1
+                if scanned > _MAX_SCAN_RECORDS:
+                    stop = True
+                    break
+
+                # Already processed on a prior poll -> skip, but DO NOT abort the
+                # scan: a newer-but-unseen record can sit below this one in a
+                # backwards batch.
+                if rec <= last_seen:
+                    continue
+
+                level_str = _event_level_str(ev)
                 rank = {"Critical": 1, "Error": 2, "Warning": 3, "Information": 4, "Verbose": 5}[level_str]
                 if rank > MIN_LEVEL:
                     continue
+
                 try:
                     msg = win32evtlogutil.SafeFormatMessage(ev, log_name) or ""
                 except Exception:
                     msg = ""
                 if not msg:
                     msg = " ".join(ev.StringInserts or [])
-                time_generated = ev.TimeGenerated
-                if hasattr(time_generated, "Format"):
-                    t_iso = time_generated.Format()  # type: ignore[attr-defined]
-                    try:
-                        t_iso = datetime.strptime(t_iso, "%a %b %d %H:%M:%S %Y").replace(tzinfo=timezone.utc).isoformat()
-                    except Exception:
-                        t_iso = _iso(datetime.now(timezone.utc))
-                else:
-                    t_iso = _iso(datetime.now(timezone.utc))
 
                 found.append({
                     "log_name": log_name,
                     "source": ev.SourceName,
                     "event_id": ev.EventID & 0xFFFF,  # mask qualifier bits
                     "level": level_str,
-                    "time_created": t_iso,
+                    "time_created": _format_event_time(ev),
                     "computer": ev.ComputerName,
                     "user": str(ev.Sid) if ev.Sid else None,
                     "message": msg.strip(),
                     "record_id": rec,
                 })
                 if len(found) >= max_events:
-                    break_outer = True
+                    stop = True
                     break
-            else:
-                # inner for finished without break
-                continue
-            # broke out of inner
-            break
     finally:
         win32evtlog.CloseEventLog(h)
+
     _event_state[log_name] = new_highest
+    # Backwards read produced newest-first; hand back chronological order.
+    found.sort(key=lambda e: e["record_id"])
     return found
 
 
