@@ -97,3 +97,11 @@ backend/syssentry.db-shm
 
 # Local patch artifacts - never commit
 *.patch
+
+# SysSentry local database (contains your PC's event logs) - never commit
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite
+*.sqlite3
